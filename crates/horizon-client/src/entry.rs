@@ -21,6 +21,30 @@ fn into_app_sandbox() -> Result<std::path::PathBuf, String> {
     Ok(documents)
 }
 
+/// Temporary iOS startup breadcrumbs: one line per stage in `Documents/horizon-boot.txt`,
+/// readable in the Files app, so a start that ends before logging begins still says how
+/// far it got. No-op off iOS.
+pub fn boot_mark(stage: &str) {
+    #[cfg(target_os = "ios")]
+    {
+        use std::io::Write as _;
+        if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+            let path = std::path::Path::new(&home)
+                .join("Documents")
+                .join("horizon-boot.txt");
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(file, "{stage}");
+            }
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = stage;
+}
+
 /// Validated startup state. No native hooks or workers may run before prepare returns.
 pub struct Startup {
     launch: LaunchArguments,
@@ -40,17 +64,21 @@ impl Startup {
 /// The trusted native sandbox is entered before freezing launch paths. Account IO,
 /// requested game-folder changes and command registration wait until after leases.
 pub fn prepare() -> Startup {
+    boot_mark("prepare: enter");
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     horizon_mod_package::holder::enter();
     #[cfg(target_os = "ios")]
     if let Err(error) = into_app_sandbox() {
+        boot_mark(&format!("prepare: sandbox error: {error}"));
         eprintln!("Horizon: {error}");
         std::process::exit(game::exit_code::USAGE);
     }
+    boot_mark("prepare: sandbox ok");
     // Before the event loop: pay the Metal framework's lazy load here,
     // where the main thread's stack is still shallow.
     #[cfg(target_os = "ios")]
     horizon_client_render::gfx::warm_up_metal();
+    boot_mark("prepare: warm-up done");
     let result: crate::Result<_> = (|| {
         let mut command = std::process::Command::new(std::env::current_exe()?);
         command.args(std::env::args_os().skip(1));
@@ -59,12 +87,15 @@ pub fn prepare() -> Startup {
         Ok((launch, options))
     })();
     let (launch, options) = result.unwrap_or_else(|error| {
+        boot_mark(&format!("prepare: launch error: {error}"));
         eprintln!("Horizon: {error}");
         std::process::exit(game::exit_code::USAGE);
     });
     let Some(options) = options else {
+        boot_mark("prepare: options none");
         std::process::exit(0);
     };
+    boot_mark("prepare: done");
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let capture = horizon_mod_package::holder::acquire(&launch);
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -127,6 +158,7 @@ pub fn start<G>(
     code: CodeRuntime,
     startup: Startup,
 ) {
+    boot_mark("start: enter");
     let _ = CODE_RUNTIME.set(code);
     let Startup {
         launch,
@@ -141,6 +173,7 @@ pub fn start<G>(
     let documents = match into_app_sandbox() {
         Ok(documents) => documents,
         Err(error) => {
+            boot_mark(&format!("start: sandbox error: {error}"));
             eprintln!("Horizon: {error}");
             std::process::exit(1);
         }
@@ -195,6 +228,7 @@ pub fn start<G>(
     );
     // The log's first line names the build, so a bug report that carries the log says which one it was.
     log::info!("Horizon {}", crash::version());
+    boot_mark("start: logging started");
     // Mods' startup bars and lines (`RegistrationContext::progress`), before they register.
     game::startup_progress::install(side == "server");
     // What a phone does with its files before the game looks for them, once the log can say so.
