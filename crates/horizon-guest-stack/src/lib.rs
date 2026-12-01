@@ -46,10 +46,21 @@ pub fn prepare_main() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "ios")))]
 fn prepare() -> std::io::Result<()> {
     // Executable link settings reserve the same stack on Windows and macOS.
     inspect_current().map_err(std::io::Error::other)
+}
+
+#[cfg(target_os = "ios")]
+fn prepare() -> std::io::Result<()> {
+    // iOS gives the main thread about 1 MiB and does not honor an
+    // executable's stack reservation, so the check above can never pass
+    // here and would refuse every start. The main thread only hosts the
+    // launcher and the event loop; every guest entry runs on a
+    // `builder()` thread with the full reservation, and `check_current`
+    // still refuses a guest entered from this thread.
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
