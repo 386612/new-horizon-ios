@@ -1,7 +1,8 @@
 name: ios
 # The game for iPhone and iPad, and nothing else: the Rust game cross-compiled for aarch64-apple-ios, wrapped by
 # packaging/ios/project.yml's HorizonGame target, and uploaded as an unsigned .ipa. No tests run here. The .ipa is then posted to Discord when the repository secret
-# DISCORD_IPA_WEBHOOK is set.
+# DISCORD_IPA_WEBHOOK is set. On 386612/new-horizon-ios every build's .ipa is also published as a prerelease
+# (tag ios-build-<run number>), so it can be downloaded without signing in to the Actions page.
 on:
   push:
     branches: [main]
@@ -182,3 +183,38 @@ jobs:
           VERSION: ${{ steps.asset.outputs.version }}
           BUILD: ${{ steps.asset.outputs.build }}
         run: bash tools/ci/publish-ios-release.sh
+
+  prerelease:
+    # This fork's own distribution: the `release` job above only publishes for
+    # the upstream repositories, so here every build (main, dispatch and PR)
+    # gets its own prerelease holding the unsigned .ipa. A re-run replaces its
+    # own prerelease; other runs' prereleases are left alone.
+    needs: ipa
+    if: github.repository == '386612/new-horizon-ios'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.ipa.outputs.artifact-id }}
+          path: ipa-artifact
+          merge-multiple: true
+      - name: Publish this build as a prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="ios-build-${GITHUB_RUN_NUMBER}"
+          gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
+          notes=$(printf '%s\n' \
+            "Unsigned .ipa from ios run #${GITHUB_RUN_NUMBER} (attempt ${GITHUB_RUN_ATTEMPT})." \
+            "\`${GITHUB_REF_NAME}@${GITHUB_SHA}\`" \
+            "🤖 Posted by \`.github/workflows/ios.yml\`, not by a person.")
+          gh release create "$tag" --prerelease \
+            --title "iOS build ${GITHUB_RUN_NUMBER}" \
+            --notes "$notes" \
+            ipa-artifact/Horizon-game-unsigned.ipa
