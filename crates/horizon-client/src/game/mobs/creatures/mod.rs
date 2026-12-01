@@ -8255,6 +8255,9 @@ impl Game<'_> {
                         (listened || added.is_some()).then_some(&mut parts),
                         out,
                     )
+                } else {
+                    // The YSM pack drew the body: no vanilla items to mark.
+                    Vec::new()
                 }
             } else {
                 Vec::new()
