@@ -47,6 +47,10 @@ pub fn prepare() -> Startup {
         eprintln!("Horizon: {error}");
         std::process::exit(game::exit_code::USAGE);
     }
+    // Before the event loop: pay the Metal framework's lazy load here,
+    // where the main thread's stack is still shallow.
+    #[cfg(target_os = "ios")]
+    horizon_client_render::gfx::warm_up_metal();
     let result: crate::Result<_> = (|| {
         let mut command = std::process::Command::new(std::env::current_exe()?);
         command.args(std::env::args_os().skip(1));
