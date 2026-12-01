@@ -53,6 +53,43 @@ pub struct LeftOut {
     pub reason: String,
 }
 
+/// The community mirror's index file, as published: a flat summary, one
+/// entry per project, read by [`Index::parse_mirror`].
+#[derive(Deserialize)]
+struct MirrorIndex {
+    mirror_base: String,
+    #[serde(default)]
+    generated_at: String,
+    mods: Vec<MirrorMod>,
+}
+
+/// One project in the mirror's index: its newest version only.
+#[derive(Deserialize)]
+struct MirrorMod {
+    id: String,
+    name: String,
+    kind: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    authors: Vec<String>,
+    #[serde(default)]
+    categories: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    license: String,
+    version: String,
+    #[serde(default)]
+    published: String,
+    #[serde(default)]
+    game: String,
+    file: String,
+    sha256: String,
+    #[serde(default)]
+    size: u64,
+}
+
 impl LeftOut {
     fn project(p: &Project, reason: String) -> LeftOut {
         LeftOut {
@@ -366,7 +403,12 @@ impl Index {
         struct Head {
             schema: u32,
         }
-        let head: Head = serde_json::from_str(text).map_err(|e| format!("not a mod index: {e}"))?;
+        let head: Head = match serde_json::from_str(text) {
+            Ok(head) => head,
+            // Not the registry's own format: the community mirror publishes a
+            // flat summary instead ([`Index::parse_mirror`]).
+            Err(_) => return Self::parse_mirror(text, local_files),
+        };
         if head.schema > SCHEMA {
             return Err(format!(
                 "the mod index is schema {}; this build reads {SCHEMA}: update Horizon",
@@ -374,6 +416,77 @@ impl Index {
             ));
         }
         let mut index: Index = serde_json::from_str(text).map_err(|e| format!("mod index: {e}"))?;
+        index.keep_valid(local_files);
+        Ok(index)
+    }
+
+    /// The community mirror's index: one flat entry per project with only
+    /// its newest version, and the files under `<mirror_base>/files/`.
+    /// Translated into the registry's shape so every reader sees one
+    /// format; [`Index::keep_valid`] then applies the same rules. The
+    /// mirror lists no per-project source, so its own base stands in, and
+    /// a content mod is read as asking for the one capability there is
+    /// (`registries`, API 0.2), which is all its summary can say.
+    fn parse_mirror(text: &str, local_files: bool) -> Result<Index, String> {
+        let mirror: MirrorIndex =
+            serde_json::from_str(text).map_err(|e| format!("not a mod index: {e}"))?;
+        let base = mirror.mirror_base.trim_end_matches('/');
+        let mut index = Index {
+            schema: SCHEMA,
+            generated: mirror.generated_at,
+            projects: mirror
+                .mods
+                .into_iter()
+                .map(|m| {
+                    let kind = Kind::from(m.kind);
+                    let (api, capabilities) = match kind {
+                        Kind::Mod => (
+                            "0.2".to_string(),
+                            Capabilities::from(vec![Capability::Registries]),
+                        ),
+                        _ => (String::new(), Capabilities::default()),
+                    };
+                    Project {
+                        id: m.id,
+                        kind,
+                        name: m.name,
+                        summary: m.summary,
+                        description: String::new(),
+                        authors: m.authors,
+                        owners: Vec::new(),
+                        license: m.license,
+                        source: base.to_string(),
+                        icon: None,
+                        categories: m.categories,
+                        tags: m.tags,
+                        screenshots: Vec::new(),
+                        key: None,
+                        versions: vec![Version {
+                            version: m.version,
+                            published: m.published,
+                            changelog: String::new(),
+                            api,
+                            side: None,
+                            capabilities,
+                            game: m.game,
+                            requires: Vec::new(),
+                            native_binaries: Vec::new(),
+                            file: File {
+                                url: format!("{base}/files/{}", m.file),
+                                name: m.file,
+                                size: m.size,
+                                sha256: m.sha256,
+                                signature: None,
+                            },
+                        }],
+                        downloads: 0,
+                        stars: 0,
+                    }
+                })
+                .collect(),
+            revoked: Vec::new(),
+            left_out: Vec::new(),
+        };
         index.keep_valid(local_files);
         Ok(index)
     }

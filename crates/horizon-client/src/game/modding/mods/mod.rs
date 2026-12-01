@@ -305,10 +305,34 @@ pub(super) fn install_registration_data(root: &Path) -> horizon_client::Result<(
 }
 
 fn builtin_registries(root: &Path) -> horizon_client::Result<horizon_protocol::registry::Builtin> {
-    let path = horizon_protocol::registry::Builtin::find(root).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "registries.json not found")
-    })?;
+    let Some(path) = horizon_protocol::registry::Builtin::find(root) else {
+        // No prepared game files yet. On a phone's first run they arrive
+        // through the launcher's download or import while the loading screen
+        // waits, so registration starts from an empty table instead of ending
+        // the process here; the resource load further in reads the real
+        // registries before any world opens. A registries.json that exists
+        // but does not parse still fails in `load` below.
+        log::warn!(
+            "Horizon: no registries.json under {}; starting with empty built-in registries until the game files arrive",
+            root.display()
+        );
+        return Ok(horizon_protocol::registry::Builtin::default());
+    };
     Ok(horizon_protocol::registry::Builtin::load(&path)?)
+}
+
+#[cfg(test)]
+mod builtin_registries_tests {
+    #[test]
+    fn missing_registries_start_empty_instead_of_failing() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-no-registries-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let builtin = super::builtin_registries(&root).unwrap();
+        assert!(builtin.registries.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 /// Freeze native component IDs before reading content or opening a connection.

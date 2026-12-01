@@ -5,6 +5,7 @@ members = [
     "crates/horizon-mod-vocab",
     "crates/horizon-game-discovery",
     "crates/horizon-cosmetics",
+    "crates/horizon-ysm",
     "crates/horizon-telemetry",
     "crates/horizon-hooks",
     "crates/horizon-mod-host",

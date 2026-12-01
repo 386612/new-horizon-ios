@@ -8242,7 +8242,7 @@ impl Game<'_> {
                         (listened || added.is_some()).then_some(&mut parts),
                         out,
                     )
-                } else {
+                } else if !self.ysm_draw_body(mob, alpha as f32, camera, packed, out) {
                     horizon_client::mobs::render::render_with_hidden(
                         mob,
                         alpha as f32,

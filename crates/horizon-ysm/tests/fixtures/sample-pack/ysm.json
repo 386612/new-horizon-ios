@@ -1,0 +1,1 @@
+{"animation":{"main":"animations/main.animation.json"},"meta":{"author":"ysm-hmod project (original sample)","id":"ysm_sample","name":"YSM Sample Humanoid"},"model":{"main":"models/model.geo.json"},"spec":"folder-format (sample, original work for pipeline testing)","texture":"textures/model.png"}

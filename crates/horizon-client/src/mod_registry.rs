@@ -24,7 +24,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Where the registry publishes its index (the launcher's `INDEX_URL`).
-pub const INDEX_URL: &str = "https://horizon-rust.github.io/horizon-mods/index.json";
+/// The registry's own site is gone; the community mirror serves the index
+/// and the files.
+pub const INDEX_URL: &str = "https://horizon-mirror.nikitagrimm.de/mods/index.json";
 /// The Minecraft version this game is: the registry's `game`.
 pub const GAME: &str = horizon_core::version::VERSION_ID;
 /// The registry's pages on the website, `<SITE>/<id>`.

@@ -1891,6 +1891,7 @@ dependencies = [
  "horizon-theme",
  "horizon-threads",
  "horizon-world",
+ "horizon-ysm",
  "java_regex",
  "log",
  "miniz_oxide 0.8.9",
@@ -2954,6 +2955,13 @@ dependencies = [
  "serde_json",
  "sha2",
  "xxhash-rust",
+]
+
+[[package]]
+name = "horizon-ysm"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
