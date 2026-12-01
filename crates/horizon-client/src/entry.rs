@@ -245,8 +245,10 @@ pub fn start<G>(
         // dragged for is the one that finds it. `scan` says what it took and what it left alone.
         horizon_client::import::scan(&documents);
     }
+    boot_mark("start: import done");
     // Mod loading emits refusals; both client and dedicated logs must exist first.
     let (_ids, _loaded_code) = load(&native, &launch);
+    boot_mark("start: mods loaded");
     crash::install(home.clone(), side);
     if horizon_world::native_load_hooks::install(
         horizon_world::native_load_hooks::NativeLoadHooks {
@@ -305,6 +307,7 @@ pub fn start<G>(
     install_client_hooks();
     raise_open_file_limit();
     if let Err(error) = game::run_with(options, native) {
+        boot_mark(&format!("start: run_with error: {error}"));
         // A bad command line is the caller's mistake, not a crash: no report.
         let missing_mods = game::dedicated::is_missing_mods_refusal(error.as_ref());
         let usage = error.is::<game::UsageError>() || missing_mods;
