@@ -23,6 +23,9 @@ pub(crate) fn register() {
     if let Err(e) = super::cosmetics::register() {
         log::error!("Cosmetics: their hooks came too late: {e}");
     }
+    if let Err(e) = super::ysm::register() {
+        log::error!("YSM models: their settings came too late: {e}");
+    }
 }
 
 /// The models of the world a window shows: its own first, then the other players and mannequins.
@@ -519,6 +522,9 @@ impl Game<'_> {
             self.serving.is_none(),
             "a server thread calls no client hook"
         );
+        // The YSM pack load runs even when it is the only Horizon
+        // feature registered, so it goes before the engine check.
+        self.ysm_frame();
         if !engine::any() {
             return;
         }

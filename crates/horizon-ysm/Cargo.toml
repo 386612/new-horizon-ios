@@ -1,0 +1,13 @@
+[package]
+name = "horizon-ysm"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license = "LGPL-3.0-or-later"
+description = "YSM-style custom player model packs for Horizon clients: the folder-format pack parser (Bedrock geometry and animations, a Molang subset) and the parsed model with its animation sampler"
+
+[dependencies]
+serde_json = "1.0.151"
+
+[lints]
+workspace = true

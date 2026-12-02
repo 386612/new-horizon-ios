@@ -3,27 +3,30 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use objc2::rc::Retained;
-use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
-use objc2_foundation::{CGFloat, CGRect, MainThreadMarker, NSObject, NSSet, NSString};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::{ClassType, DeclaredClass, declare_class, msg_send, msg_send_id, mutability, sel};
+use objc2_foundation::{
+    CGFloat, CGPoint, CGRect, CGSize, MainThreadMarker, NSArray, NSAttributedStringKey,
+    NSComparisonResult, NSDictionary, NSObject, NSRange, NSSet, NSString,
+};
 use objc2_ui_kit::{
     UICoordinateSpace, UIEvent, UIForceTouchCapability, UIGestureRecognizer,
     UIGestureRecognizerDelegate, UIGestureRecognizerState, UIHoverGestureRecognizer, UIKeyInput,
     UIPanGestureRecognizer, UIPinchGestureRecognizer, UIPress, UIPressesEvent, UIResponder,
-    UIRotationGestureRecognizer, UITapGestureRecognizer, UITextInputTraits, UITouch, UITouchPhase,
-    UITouchType, UITraitEnvironment, UIView,
+    UIRotationGestureRecognizer, UITapGestureRecognizer, UITextInput, UITextInputDelegate,
+    UITextInputTokenizer, UITextInputTraits, UITextLayoutDirection, UITextPosition, UITextRange,
+    UITextSelectionRect, UITouch, UITouchPhase, UITouchType, UITraitEnvironment, UIView,
 };
 
 use super::app_state::{self, EventWrapper};
 use super::gesture_delta::{GestureDelta, PanDelta};
+use super::text_input::{self, WinitTextPosition, WinitTextRange, WinitTextTokenizer};
 use super::window::WinitUIWindow;
 use crate::dpi::PhysicalPosition;
 use crate::event::{ElementState, Event, Force, Ime, KeyEvent, Touch, TouchPhase, WindowEvent};
-use crate::keyboard::{
-    Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey,
-};
-use crate::platform_impl::platform::DEVICE_ID;
+use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
 use crate::platform_impl::KeyEventExtra;
+use crate::platform_impl::platform::DEVICE_ID;
 use crate::window::{WindowAttributes, WindowId as RootWindowId};
 
 pub struct WinitViewState {
@@ -37,6 +40,14 @@ pub struct WinitViewState {
     pan_delta: PanDelta,
     ime_allowed: Cell<bool>,
     hidden_input: Retained<UIView>,
+    /// The `UITextInput` composition (marked) text. Committed text is
+    /// forwarded to the game at once, so this is the view's whole
+    /// document; positions are UTF-16 offsets into it.
+    marked_text: RefCell<Option<String>>,
+    /// The selection within the composition, as UTF-16 offsets.
+    text_selection: Cell<(isize, isize)>,
+    input_delegate: RefCell<Option<Retained<ProtocolObject<dyn UITextInputDelegate>>>>,
+    text_tokenizer: RefCell<Option<Retained<ProtocolObject<dyn UITextInputTokenizer>>>>,
     held_keys: RefCell<HashMap<usize, KeyEvent>>,
     mouse: super::hardware_mouse::Mouse,
 }
@@ -46,7 +57,9 @@ fn gesture_phase(state: UIGestureRecognizerState) -> Option<TouchPhase> {
         UIGestureRecognizerState::Began => TouchPhase::Started,
         UIGestureRecognizerState::Changed => TouchPhase::Moved,
         UIGestureRecognizerState::Ended => TouchPhase::Ended,
-        UIGestureRecognizerState::Cancelled | UIGestureRecognizerState::Failed => TouchPhase::Cancelled,
+        UIGestureRecognizerState::Cancelled | UIGestureRecognizerState::Failed => {
+            TouchPhase::Cancelled
+        }
         _ => return None,
     })
 }
@@ -349,12 +362,412 @@ declare_class!(
 
         #[method(insertText:)]
         fn insert_text(&self, text: &NSString) {
-            self.handle_insert_text(text)
+            self.guarded("insert text callback", |view| {
+                // Text the input method commits replaces the composition
+                // in flight; the game's own commit handling ends its
+                // preedit, except for an empty insertion, which needs
+                // the word.
+                let had_composition = {
+                    let mut marked = view.ivars().marked_text.borrow_mut();
+                    marked.take().is_some()
+                };
+                if had_composition {
+                    view.ivars().text_selection.set((0, 0));
+                    if text.length() == 0 {
+                        view.emit_ime(Ime::Preedit(String::new(), None));
+                    }
+                }
+                view.handle_insert_text(text)
+            });
         }
 
         #[method(deleteBackward)]
         fn delete_backward(&self) {
-            self.handle_delete_backward()
+            self.guarded("delete backward callback", |view| {
+                // Inside a composition, deletion edits the marked text
+                // (and is reported as a preedit), not the field behind
+                // it.
+                let updated = {
+                    let mut marked = view.ivars().marked_text.borrow_mut();
+                    marked.as_mut().map(|text| {
+                        text.pop();
+                        text.clone()
+                    })
+                };
+                match updated {
+                    Some(text) if !text.is_empty() => {
+                        let end = text.len();
+                        view.set_composition(Some(text), Some((end, end)));
+                    },
+                    Some(_) => view.set_composition(None, None),
+                    None => view.handle_delete_backward(),
+                }
+            });
+        }
+    }
+
+    unsafe impl UITextInput for WinitView {
+        #[method_id(textInRange:)]
+        fn text_in_range(&self, range: &UITextRange) -> Option<Retained<NSString>> {
+            self.guarded_val("text in range", None, |view| {
+                let doc = view.composition_text();
+                let (start, end) = text_input::range_offsets(range);
+                let lo = text_input::utf16_to_byte(&doc, start.min(end));
+                let hi = text_input::utf16_to_byte(&doc, start.max(end));
+                Some(NSString::from_str(&doc[lo..hi]))
+            })
+        }
+
+        #[method(replaceRange:withText:)]
+        fn replace_range_with_text(&self, range: &UITextRange, text: &NSString) {
+            self.guarded("replace range", |view| {
+                let composing = view.ivars().marked_text.borrow().is_some();
+                if !composing {
+                    // No composition: the document is empty, so a
+                    // replacement is plain committed text.
+                    if text.length() > 0 {
+                        view.handle_insert_text(text);
+                    }
+                    return;
+                }
+                let doc = view.composition_text();
+                let (start, end) = text_input::range_offsets(range);
+                let lo = text_input::utf16_to_byte(&doc, start.min(end));
+                let hi = text_input::utf16_to_byte(&doc, start.max(end));
+                let text = text.to_string();
+                let mut new = String::with_capacity(doc.len() - (hi - lo) + text.len());
+                new.push_str(&doc[..lo]);
+                new.push_str(&text);
+                new.push_str(&doc[hi..]);
+                if new.is_empty() {
+                    view.set_composition(None, None);
+                } else {
+                    let cursor = lo + text.len();
+                    view.set_composition(Some(new), Some((cursor, cursor)));
+                }
+            });
+        }
+
+        #[method_id(selectedTextRange)]
+        fn selected_text_range(&self) -> Option<Retained<UITextRange>> {
+            self.guarded_val("selected text range", None, |view| {
+                let (start, end) = view.ivars().text_selection.get();
+                Some(view.text_range(start, end))
+            })
+        }
+
+        #[method(setSelectedTextRange:)]
+        fn set_selected_text_range(&self, range: Option<&UITextRange>) {
+            self.guarded("set selected text range", |view| {
+                let len = view.document_len();
+                let selection = range.map_or((0, 0), |range| {
+                    let (start, end) = text_input::range_offsets(range);
+                    (start.clamp(0, len), end.clamp(0, len))
+                });
+                view.ivars().text_selection.set(selection);
+            });
+        }
+
+        #[method_id(markedTextRange)]
+        fn marked_text_range(&self) -> Option<Retained<UITextRange>> {
+            self.guarded_val("marked text range", None, |view| {
+                let composing = view.ivars().marked_text.borrow().is_some();
+                composing.then(|| view.text_range(0, view.document_len()))
+            })
+        }
+
+        #[method_id(markedTextStyle)]
+        fn marked_text_style(
+            &self,
+        ) -> Option<Retained<NSDictionary<NSAttributedStringKey, AnyObject>>> {
+            None
+        }
+
+        #[method(setMarkedTextStyle:)]
+        fn set_marked_text_style(
+            &self,
+            _style: Option<&NSDictionary<NSAttributedStringKey, AnyObject>>,
+        ) {
+        }
+
+        #[method(setMarkedText:selectedRange:)]
+        fn set_marked_text_selected_range(
+            &self,
+            text: Option<&NSString>,
+            range: NSRange,
+        ) {
+            self.guarded("set marked text", |view| {
+                let Some(text) = text.map(ToString::to_string).filter(|text| !text.is_empty())
+                else {
+                    view.set_composition(None, None);
+                    return;
+                };
+                let start = range.location as isize;
+                let end = start + range.length as isize;
+                let cursor = (
+                    text_input::utf16_to_byte(&text, start),
+                    text_input::utf16_to_byte(&text, end),
+                );
+                view.set_composition(Some(text), Some(cursor));
+            });
+        }
+
+        #[method(unmarkText)]
+        fn unmark_text(&self) {
+            self.guarded("unmark text", |view| view.commit_composition());
+        }
+
+        #[method_id(beginningOfDocument)]
+        fn beginning_of_document(&self) -> Retained<UITextPosition> {
+            self.guarded_val(
+                "beginning of document",
+                unsafe { Retained::cast(WinitTextPosition::new(0)) },
+                |view| view.text_position(0),
+            )
+        }
+
+        #[method_id(endOfDocument)]
+        fn end_of_document(&self) -> Retained<UITextPosition> {
+            self.guarded_val(
+                "end of document",
+                unsafe { Retained::cast(WinitTextPosition::new(0)) },
+                |view| view.text_position(view.document_len()),
+            )
+        }
+
+        #[method_id(textRangeFromPosition:toPosition:)]
+        fn text_range_from_position_to_position(
+            &self,
+            from: &UITextPosition,
+            to: &UITextPosition,
+        ) -> Option<Retained<UITextRange>> {
+            self.guarded_val("text range from positions", None, |view| {
+                Some(view.text_range(
+                    text_input::position_offset(from),
+                    text_input::position_offset(to),
+                ))
+            })
+        }
+
+        #[method_id(positionFromPosition:offset:)]
+        fn position_from_position_offset(
+            &self,
+            position: &UITextPosition,
+            offset: isize,
+        ) -> Option<Retained<UITextPosition>> {
+            self.guarded_val("position from position", None, |view| {
+                Some(view.text_position(text_input::position_offset(position) + offset))
+            })
+        }
+
+        #[method_id(positionFromPosition:inDirection:offset:)]
+        fn position_from_position_in_direction_offset(
+            &self,
+            position: &UITextPosition,
+            direction: UITextLayoutDirection,
+            offset: isize,
+        ) -> Option<Retained<UITextPosition>> {
+            self.guarded_val("position in direction", None, |view| {
+                let delta = match direction {
+                    UITextLayoutDirection::Right => offset,
+                    UITextLayoutDirection::Left => -offset,
+                    _ => 0,
+                };
+                Some(view.text_position(text_input::position_offset(position) + delta))
+            })
+        }
+
+        #[method(comparePosition:toPosition:)]
+        fn compare_position_to_position(
+            &self,
+            position: &UITextPosition,
+            other: &UITextPosition,
+        ) -> NSComparisonResult {
+            self.guarded_val(
+                "compare position",
+                std::cmp::Ordering::Equal.into(),
+                |_view| {
+                    text_input::position_offset(position)
+                        .cmp(&text_input::position_offset(other))
+                        .into()
+                },
+            )
+        }
+
+        #[method(offsetFromPosition:toPosition:)]
+        fn offset_from_position_to_position(
+            &self,
+            from: &UITextPosition,
+            to: &UITextPosition,
+        ) -> isize {
+            self.guarded_val("offset from position", 0, |_view| {
+                text_input::position_offset(to) - text_input::position_offset(from)
+            })
+        }
+
+        #[method_id(inputDelegate)]
+        fn input_delegate(&self) -> Option<Retained<ProtocolObject<dyn UITextInputDelegate>>> {
+            self.guarded_val("input delegate", None, |view| {
+                let delegate = view.ivars().input_delegate.borrow();
+                delegate.as_ref().and_then(|delegate| {
+                    let ptr = &**delegate as *const ProtocolObject<dyn UITextInputDelegate>;
+                    // SAFETY: The stored delegate is alive; this balances
+                    // the retain the getter's return semantics require. A
+                    // failed retain reads as no delegate, never a panic.
+                    unsafe { Retained::retain(ptr as *mut _) }
+                })
+            })
+        }
+
+        #[method(setInputDelegate:)]
+        fn set_input_delegate(
+            &self,
+            delegate: Option<&ProtocolObject<dyn UITextInputDelegate>>,
+        ) {
+            self.guarded("set input delegate", |view| {
+                *view.ivars().input_delegate.borrow_mut() = delegate.and_then(|delegate| {
+                    // SAFETY: The delegate is alive for the input
+                    // session; retaining it for the view's lifetime is
+                    // the conservative reading of the protocol's
+                    // `assign` property. A failed retain stores nothing.
+                    let ptr = delegate as *const ProtocolObject<dyn UITextInputDelegate>;
+                    unsafe { Retained::retain(ptr as *mut _) }
+                });
+            });
+        }
+
+        #[method_id(tokenizer)]
+        fn tokenizer(&self) -> Retained<ProtocolObject<dyn UITextInputTokenizer>> {
+            let cached = self.guarded_val("tokenizer", None, |view| {
+                let cached = view.ivars().text_tokenizer.borrow();
+                cached.as_ref().and_then(|tokenizer| {
+                    let ptr = &**tokenizer as *const ProtocolObject<dyn UITextInputTokenizer>;
+                    // SAFETY: The cached tokenizer is alive; this
+                    // balances the retain the getter's return semantics
+                    // require. A failed retain reads as uncached.
+                    unsafe { Retained::retain(ptr as *mut _) }
+                })
+            });
+            match cached {
+                Some(tokenizer) => tokenizer,
+                None => {
+                    let tokenizer = ProtocolObject::from_retained(WinitTextTokenizer::new());
+                    let ptr = &*tokenizer as *const ProtocolObject<dyn UITextInputTokenizer>;
+                    // SAFETY: The tokenizer was just created and is
+                    // alive. Caching is best-effort: a failed retain
+                    // just means the next call builds another.
+                    if let Some(cached) = unsafe { Retained::retain(ptr as *mut _) } {
+                        self.guarded("cache tokenizer", |view| {
+                            *view.ivars().text_tokenizer.borrow_mut() = Some(cached);
+                        });
+                    }
+                    tokenizer
+                },
+            }
+        }
+
+        #[method_id(positionWithinRange:farthestInDirection:)]
+        fn position_within_range_farthest_in_direction(
+            &self,
+            range: &UITextRange,
+            direction: UITextLayoutDirection,
+        ) -> Option<Retained<UITextPosition>> {
+            self.guarded_val("position within range", None, |view| {
+                let (start, end) = text_input::range_offsets(range);
+                let offset = match direction {
+                    UITextLayoutDirection::Left | UITextLayoutDirection::Up => start,
+                    _ => end,
+                };
+                Some(view.text_position(offset))
+            })
+        }
+
+        #[method_id(characterRangeByExtendingPosition:inDirection:)]
+        fn character_range_by_extending_position_in_direction(
+            &self,
+            position: &UITextPosition,
+            direction: UITextLayoutDirection,
+        ) -> Option<Retained<UITextRange>> {
+            self.guarded_val("character range by extending", None, |view| {
+                let doc = view.composition_text();
+                let at = text_input::utf16_to_byte(&doc, text_input::position_offset(position));
+                let (lo, hi) = match direction {
+                    UITextLayoutDirection::Right => {
+                        let next = doc[at..].chars().next().map_or(at, |c| at + c.len_utf8());
+                        (at, next)
+                    },
+                    UITextLayoutDirection::Left => {
+                        let prev =
+                            doc[..at].chars().next_back().map_or(at, |c| at - c.len_utf8());
+                        (prev, at)
+                    },
+                    _ => (at, at),
+                };
+                Some(view.text_range(
+                    text_input::byte_to_utf16(&doc, lo),
+                    text_input::byte_to_utf16(&doc, hi),
+                ))
+            })
+        }
+
+        #[method(firstRectForRange:)]
+        fn first_rect_for_range(&self, _range: &UITextRange) -> CGRect {
+            // The game reports its caret through `set_ime_cursor_area`,
+            // which iOS ignores; anchor the candidate window at the
+            // view's top-left rather than nowhere.
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1.0, 20.0))
+        }
+
+        #[method(caretRectForPosition:)]
+        fn caret_rect_for_position(&self, _position: &UITextPosition) -> CGRect {
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1.0, 20.0))
+        }
+
+        #[method_id(selectionRectsForRange:)]
+        fn selection_rects_for_range(
+            &self,
+            _range: &UITextRange,
+        ) -> Retained<NSArray<UITextSelectionRect>> {
+            NSArray::new()
+        }
+
+        #[method_id(closestPositionToPoint:)]
+        fn closest_position_to_point(
+            &self,
+            _point: CGPoint,
+        ) -> Option<Retained<UITextPosition>> {
+            self.guarded_val("closest position to point", None, |view| {
+                Some(view.text_position(view.document_len()))
+            })
+        }
+
+        #[method_id(closestPositionToPoint:withinRange:)]
+        fn closest_position_to_point_within_range(
+            &self,
+            _point: CGPoint,
+            range: &UITextRange,
+        ) -> Option<Retained<UITextPosition>> {
+            self.guarded_val("closest position within range", None, |view| {
+                let (_, end) = text_input::range_offsets(range);
+                Some(view.text_position(end))
+            })
+        }
+
+        #[method_id(characterRangeAtPoint:)]
+        fn character_range_at_point(&self, _point: CGPoint) -> Option<Retained<UITextRange>> {
+            self.guarded_val("character range at point", None, |view| {
+                let len = view.document_len();
+                Some(view.text_range(len, len))
+            })
+        }
+
+        #[method(shouldChangeTextInRange:replacementText:)]
+        fn should_change_text_in_range_replacement_text(
+            &self,
+            _range: &UITextRange,
+            _text: &NSString,
+        ) -> bool {
+            true
         }
     }
 );
@@ -376,6 +789,10 @@ impl WinitView {
             pan_delta: PanDelta::default(),
             ime_allowed: Cell::new(false),
             hidden_input: unsafe { UIView::new(mtm) },
+            marked_text: RefCell::new(None),
+            text_selection: Cell::new((0, 0)),
+            input_delegate: RefCell::new(None),
+            text_tokenizer: RefCell::new(None),
             held_keys: RefCell::new(HashMap::new()),
             mouse: super::hardware_mouse::Mouse::default(),
         });
@@ -704,82 +1121,202 @@ impl WinitView {
         handled
     }
 
+    /// Run `f` with panics caught. The game receives text events
+    /// synchronously inside these deliveries, so a panic anywhere in
+    /// the text-input path — this backend's methods, or the game's
+    /// event handler — would otherwise unwind into UIKit and abort
+    /// the game. The panic's message is appended to
+    /// `horizon-text-input-panic.txt` in Documents, where the Files
+    /// app can reach it, and the input is dropped.
+    fn guarded(&self, what: &str, f: impl FnOnce(&Self)) {
+        self.guarded_val(what, (), |view| f(view));
+    }
+
+    /// Run `f` with panics caught, returning its value, or `default`
+    /// when it panicked (reported the same way as [`Self::guarded`]).
+    /// Every `UITextInput` callback goes through here: UIKit calls
+    /// them back while a delivery is in flight — asking for the
+    /// marked range or the text in a range as the responder resigns
+    /// on Enter, for one — and a re-entrant borrow or any other
+    /// panic in one of them must not abort the game either.
+    fn guarded_val<T>(&self, what: &str, default: T, f: impl FnOnce(&Self) -> T) -> T {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
+            Ok(value) => value,
+            Err(payload) => {
+                Self::report_panic(what, &payload);
+                default
+            }
+        }
+    }
+
+    fn report_panic(what: &str, payload: &(dyn std::any::Any + Send)) {
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        let path = std::env::home_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("Documents")
+            .join("horizon-text-input-panic.txt");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = file.write_all(format!("{stamp} {what}: {message}\n").as_bytes());
+        }
+    }
+
+    /// Send an `Ime` event to the game.
+    fn emit_ime(&self, ime: Ime) {
+        let Some(window) = self.window() else { return };
+        let window_id = RootWindowId(window.id());
+        self.guarded("ime event", |view| {
+            app_state::handle_nonuser_event(
+                MainThreadMarker::from(view),
+                EventWrapper::StaticEvent(Event::WindowEvent {
+                    window_id,
+                    event: WindowEvent::Ime(ime.clone()),
+                }),
+            );
+        });
+    }
+
+    /// The composition (marked) text, which is the view's whole
+    /// document: committed text is forwarded to the game at once and
+    /// never stored here.
+    fn composition_text(&self) -> String {
+        self.ivars()
+            .marked_text
+            .borrow()
+            .clone()
+            .unwrap_or_default()
+    }
+
+    /// The document's length in UTF-16 code units, the unit UIKit
+    /// offsets use.
+    fn document_len(&self) -> isize {
+        text_input::utf16_len(&self.composition_text())
+    }
+
+    fn text_position(&self, offset: isize) -> Retained<UITextPosition> {
+        let offset = offset.clamp(0, self.document_len());
+        unsafe { Retained::cast(WinitTextPosition::new(offset)) }
+    }
+
+    fn text_range(&self, start: isize, end: isize) -> Retained<UITextRange> {
+        unsafe { Retained::cast(WinitTextRange::new(start, end)) }
+    }
+
+    /// Replace the composition and tell the game, as `Ime::Preedit`
+    /// with the selection as a byte range in the text. `None` ends the
+    /// composition without committing it.
+    fn set_composition(&self, text: Option<String>, cursor: Option<(usize, usize)>) {
+        let had = self.ivars().marked_text.borrow().is_some();
+        *self.ivars().marked_text.borrow_mut() = text.clone();
+        match text {
+            Some(text) => {
+                let cursor = cursor.unwrap_or((text.len(), text.len()));
+                let selection = (
+                    text_input::byte_to_utf16(&text, cursor.0),
+                    text_input::byte_to_utf16(&text, cursor.1),
+                );
+                self.ivars().text_selection.set(selection);
+                self.emit_ime(Ime::Preedit(text, Some(cursor)));
+            }
+            None => {
+                self.ivars().text_selection.set((0, 0));
+                if had {
+                    self.emit_ime(Ime::Preedit(String::new(), None));
+                }
+            }
+        }
+    }
+
+    /// Commit the composition, if any: the game receives its text as
+    /// `Ime::Commit`, which also ends its preedit display.
+    fn commit_composition(&self) {
+        let text = self.ivars().marked_text.borrow_mut().take();
+        self.ivars().text_selection.set((0, 0));
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            self.emit_ime(Ime::Commit(text));
+        }
+    }
+
     fn handle_insert_text(&self, text: &NSString) {
         let Some(window) = self.window() else { return };
         let window_id = RootWindowId(window.id());
-        let mtm = MainThreadMarker::from(self);
         let text = text.to_string();
         if let Some(committed) = super::hardware_keyboard::multiline_commit(&text) {
             if self.ivars().ime_allowed.get() {
-                app_state::handle_nonuser_event(
-                    mtm,
-                    EventWrapper::StaticEvent(Event::WindowEvent {
-                        window_id,
-                        event: WindowEvent::Ime(Ime::Commit(committed)),
-                    }),
-                );
+                self.emit_ime(Ime::Commit(committed));
             }
             return;
         }
-        app_state::handle_nonuser_events(
-            mtm,
-            super::hardware_keyboard::insert_text_keys(&text)
-                .into_iter()
-                .flat_map(|(physical_key, logical_key)| {
-                    let text = match &logical_key {
-                        Key::Character(text) => Some(text.clone()),
-                        _ => None,
-                    };
-                    [ElementState::Pressed, ElementState::Released].map(|state| {
-                        EventWrapper::StaticEvent(Event::WindowEvent {
-                            window_id,
-                            event: WindowEvent::KeyboardInput {
-                                event: KeyEvent {
-                                    text: if state == ElementState::Pressed {
-                                        text.clone()
-                                    } else {
-                                        None
-                                    },
-                                    state,
-                                    location: KeyLocation::Standard,
-                                    repeat: false,
-                                    logical_key: logical_key.clone(),
-                                    physical_key,
-                                    platform_specific: KeyEventExtra {},
+        let events: Vec<EventWrapper> = super::hardware_keyboard::insert_text_keys(&text)
+            .into_iter()
+            .flat_map(|(physical_key, logical_key)| {
+                let text = match &logical_key {
+                    Key::Character(text) => Some(text.clone()),
+                    _ => None,
+                };
+                [ElementState::Pressed, ElementState::Released].map(|state| {
+                    EventWrapper::StaticEvent(Event::WindowEvent {
+                        window_id,
+                        event: WindowEvent::KeyboardInput {
+                            event: KeyEvent {
+                                text: if state == ElementState::Pressed {
+                                    text.clone()
+                                } else {
+                                    None
                                 },
-                                is_synthetic: false,
-                                device_id: DEVICE_ID,
+                                state,
+                                location: KeyLocation::Standard,
+                                repeat: false,
+                                logical_key: logical_key.clone(),
+                                physical_key,
+                                platform_specific: KeyEventExtra {},
                             },
-                        })
+                            is_synthetic: false,
+                            device_id: DEVICE_ID,
+                        },
                     })
-                }),
-        );
+                })
+            })
+            .collect();
+        self.guarded("insert text", |view| {
+            app_state::handle_nonuser_events(MainThreadMarker::from(view), events);
+        });
     }
 
     fn handle_delete_backward(&self) {
         let Some(window) = self.window() else { return };
         let window_id = RootWindowId(window.id());
-        let mtm = MainThreadMarker::from(self);
-        app_state::handle_nonuser_events(
-            mtm,
-            [ElementState::Pressed, ElementState::Released].map(|state| {
-                EventWrapper::StaticEvent(Event::WindowEvent {
-                    window_id,
-                    event: WindowEvent::KeyboardInput {
-                        device_id: DEVICE_ID,
-                        event: KeyEvent {
-                            state,
-                            logical_key: Key::Named(NamedKey::Backspace),
-                            physical_key: PhysicalKey::Code(KeyCode::Backspace),
-                            platform_specific: KeyEventExtra {},
-                            repeat: false,
-                            location: KeyLocation::Standard,
-                            text: None,
-                        },
-                        is_synthetic: false,
+        let events = [ElementState::Pressed, ElementState::Released].map(|state| {
+            EventWrapper::StaticEvent(Event::WindowEvent {
+                window_id,
+                event: WindowEvent::KeyboardInput {
+                    device_id: DEVICE_ID,
+                    event: KeyEvent {
+                        state,
+                        logical_key: Key::Named(NamedKey::Backspace),
+                        physical_key: PhysicalKey::Code(KeyCode::Backspace),
+                        platform_specific: KeyEventExtra {},
+                        repeat: false,
+                        location: KeyLocation::Standard,
+                        text: None,
                     },
-                })
-            }),
-        );
+                    is_synthetic: false,
+                },
+            })
+        });
+        self.guarded("delete backward", |view| {
+            app_state::handle_nonuser_events(MainThreadMarker::from(view), events);
+        });
     }
 }

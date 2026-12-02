@@ -831,7 +831,13 @@ impl Game<'_> {
         // translucent_body marks the body OIT for the ghostly look. Only first
         // person and dead players skip it.
         let body = body || self.spectator();
-        let items = if body && m.is_invisible() {
+        // A loaded YSM pack replaces the body outright (Stage 1: no
+        // armour or layers on it); spectators keep the vanilla ghost.
+        let replaced =
+            body && !self.spectator() && self.ysm_draw_body(m, alpha as f32, camera, packed, out);
+        let items = if replaced {
+            Vec::new()
+        } else if body && m.is_invisible() {
             horizon_client::mobs::render::render_avatar_seen_invisible_with_hidden(
                 m,
                 alpha as f32,
