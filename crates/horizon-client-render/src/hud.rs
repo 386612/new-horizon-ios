@@ -148,6 +148,10 @@ pub const MINIMAP_SPRITE: &str = "horizon/minimap";
 /// enough for a world map's 1024 blocks at a block a pixel.
 pub const MOD_IMAGE_SPRITE: &str = "horizon/modimage";
 pub const MOD_IMAGE_SIZE: u32 = 1024;
+/// The atlas region the YSM model extra patches its pack texture
+/// into (game/interface/ysm), at up to this many texels square.
+pub const YSM_MODEL_SPRITE: &str = "horizon/ysm-model";
+pub const YSM_MODEL_SIZE: u32 = 512;
 /// Atlas slots for downloaded player skins (`skins/<sha1>`), 64x64 each.
 /// Vanilla registers a texture per skin. Here the slots are shared
 /// (`skins::SkinSlots`): skins drawn in the last frame keep theirs, and a
@@ -978,6 +982,13 @@ impl HudAtlas {
                 Vec::new(),
             ));
         }
+        // The YSM model extra's pack texture (game/interface/ysm).
+        images.push((
+            YSM_MODEL_SPRITE.into(),
+            YSM_MODEL_SIZE,
+            YSM_MODEL_SIZE,
+            Vec::new(),
+        ));
         // Downloaded skins (game/interface/scoreboard/mod.rs).
         for i in 0..SKIN_SLOTS {
             images.push((format!("horizon/skin{i}"), 64, 64, Vec::new()));

@@ -1,6 +1,6 @@
 //! Turning a parsed pack (`horizon_ysm::DynModel`, Bedrock space)
 //! into the engine's model tree (`mobs::Part`, engine model space),
-//! and the pack texture into the 64×64 RGBA a skin slot holds.
+//! and the pack texture into RGBA at its own resolution.
 //!
 //! The frame conversion lives only here. Bedrock space: y up, pivots
 //! absolute, the feet at y = 0. Engine model space (what
@@ -228,12 +228,11 @@ fn cube_polygons(cube: &DynCube, model: &DynModel, bone_pivot: [f32; 3]) -> Vec<
     out
 }
 
-/// The pack texture as a skin slot's 64×64 RGBA: PNG-decoded (the
-/// cosmetics decoder's settings) and resampled by nearest texel, as
-/// `skins::resample_64` does for downloaded skins. The aspect is
-/// squashed; the UVs are over the whole texture, so the mapping
-/// survives — only the resolution is Stage 1's limit.
-pub(super) fn texture_64(png: &[u8]) -> Option<Vec<u8>> {
+/// The pack texture as RGBA at its own resolution: PNG-decoded
+/// (the cosmetics decoder's settings), resampled by nearest texel
+/// only when it exceeds the atlas region the glue patches it into
+/// (`hud::YSM_MODEL_SIZE` square). Returns the pixels and the size.
+pub(super) fn texture_rgba(png: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
@@ -261,15 +260,22 @@ pub(super) fn texture_64(png: &[u8]) -> Option<Vec<u8>> {
     if rgba.len() < w * h * 4 {
         return None;
     }
-    let mut out = vec![0u8; 64 * 64 * 4];
-    for y in 0..64 {
-        for x in 0..64 {
-            let s = ((y * h / 64) * w + x * w / 64) * 4;
-            let d = (y * 64 + x) * 4;
+    let max = horizon_client::hud::YSM_MODEL_SIZE as usize;
+    if w <= max && h <= max {
+        return Some((rgba, width, height));
+    }
+    let f = (max as f32 / w as f32).min(max as f32 / h as f32);
+    let nw = ((w as f32 * f).round() as usize).max(1);
+    let nh = ((h as f32 * f).round() as usize).max(1);
+    let mut out = vec![0u8; nw * nh * 4];
+    for y in 0..nh {
+        for x in 0..nw {
+            let s = ((y * h / nh) * w + x * w / nw) * 4;
+            let d = (y * nw + x) * 4;
             out[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
         }
     }
-    Some(out)
+    Some((out, nw as u32, nh as u32))
 }
 
 #[cfg(test)]

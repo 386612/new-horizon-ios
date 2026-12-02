@@ -19,7 +19,10 @@ first responder without showing a software keyboard during gameplay; set_ime_all
 its input view. The view also conforms to UITextInput (src/platform_impl/ios/text_input.rs):
 the composition (marked) text is the whole document — committed text is forwarded as key or
 Ime events at once — so marked-text input methods compose into Ime::Preedit and commit into
-Ime::Commit, while plain insertion/deletion keeps the UIKeyInput key-event path. A view
+Ime::Commit, while plain insertion/deletion keeps the UIKeyInput key-event path. The tokenizer
+is a minimal own implementation over that document. Text-event delivery is panic-guarded: a
+panic in the path is caught, noted in Documents/horizon-text-input-panic.txt, and dropped
+instead of aborting the game. A view
 can receive late UIKit callbacks during window changes. The iOS backend drops
 view events when the view has no owning winit window.
 

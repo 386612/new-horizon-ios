@@ -14,14 +14,13 @@ use objc2_ui_kit::{
     UIGestureRecognizerDelegate, UIGestureRecognizerState, UIHoverGestureRecognizer, UIKeyInput,
     UIPanGestureRecognizer, UIPinchGestureRecognizer, UIPress, UIPressesEvent, UIResponder,
     UIRotationGestureRecognizer, UITapGestureRecognizer, UITextInput, UITextInputDelegate,
-    UITextInputStringTokenizer, UITextInputTokenizer, UITextInputTraits, UITextLayoutDirection,
-    UITextPosition, UITextRange, UITextSelectionRect, UITouch, UITouchPhase, UITouchType,
-    UITraitEnvironment, UIView,
+    UITextInputTokenizer, UITextInputTraits, UITextLayoutDirection, UITextPosition, UITextRange,
+    UITextSelectionRect, UITouch, UITouchPhase, UITouchType, UITraitEnvironment, UIView,
 };
 
 use super::app_state::{self, EventWrapper};
 use super::gesture_delta::{GestureDelta, PanDelta};
-use super::text_input::{self, WinitTextPosition, WinitTextRange};
+use super::text_input::{self, WinitTextPosition, WinitTextRange, WinitTextTokenizer};
 use super::window::WinitUIWindow;
 use crate::dpi::PhysicalPosition;
 use crate::event::{ElementState, Event, Force, Ime, KeyEvent, Touch, TouchPhase, WindowEvent};
@@ -366,7 +365,11 @@ declare_class!(
             // Text the input method commits replaces the composition in
             // flight; the game's own commit handling ends its preedit,
             // except for an empty insertion, which needs the word.
-            if self.ivars().marked_text.borrow_mut().take().is_some() {
+            let had_composition = {
+                let mut marked = self.ivars().marked_text.borrow_mut();
+                marked.take().is_some()
+            };
+            if had_composition {
                 self.ivars().text_selection.set((0, 0));
                 if text.length() == 0 {
                     self.emit_ime(Ime::Preedit(String::new(), None));
@@ -409,7 +412,8 @@ declare_class!(
 
         #[method(replaceRange:withText:)]
         fn replace_range_with_text(&self, range: &UITextRange, text: &NSString) {
-            if self.ivars().marked_text.borrow().is_none() {
+            let composing = self.ivars().marked_text.borrow().is_some();
+            if !composing {
                 // No composition: the document is empty, so a
                 // replacement is plain committed text.
                 if text.length() > 0 {
@@ -452,11 +456,8 @@ declare_class!(
 
         #[method_id(markedTextRange)]
         fn marked_text_range(&self) -> Option<Retained<UITextRange>> {
-            self.ivars()
-                .marked_text
-                .borrow()
-                .is_some()
-                .then(|| self.text_range(0, self.document_len()))
+            let composing = self.ivars().marked_text.borrow().is_some();
+            composing.then(|| self.text_range(0, self.document_len()))
         }
 
         #[method_id(markedTextStyle)]
@@ -605,18 +606,7 @@ declare_class!(
             match cached {
                 Some(tokenizer) => tokenizer,
                 None => {
-                    let mtm =
-                        MainThreadMarker::new().expect("the tokenizer is made on the main thread");
-                    // SAFETY: The view is a `UIResponder` (a `UIView`
-                    // subclass), which is what the tokenizer retains as
-                    // its text input.
-                    let tokenizer = unsafe {
-                        UITextInputStringTokenizer::initWithTextInput(
-                            mtm.alloc(),
-                            &*(self as *const Self as *const UIResponder),
-                        )
-                    };
-                    let tokenizer = ProtocolObject::from_retained(tokenizer);
+                    let tokenizer = ProtocolObject::from_retained(WinitTextTokenizer::new());
                     let ptr = &*tokenizer as *const ProtocolObject<dyn UITextInputTokenizer>;
                     // SAFETY: The tokenizer was just created and is alive.
                     let cached = unsafe { Retained::retain(ptr as *mut _) }
@@ -1071,16 +1061,52 @@ impl WinitView {
         handled
     }
 
+    /// Run `f` with panics caught. The game receives text events
+    /// synchronously inside these deliveries, so a panic anywhere in
+    /// the text-input path — this backend's methods, or the game's
+    /// event handler — would otherwise unwind into UIKit and abort
+    /// the game. The panic's message is appended to
+    /// `horizon-text-input-panic.txt` in Documents, where the Files
+    /// app can reach it, and the input is dropped.
+    fn guarded(&self, what: &str, f: impl FnOnce(&Self)) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        if let Err(payload) = result {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            let path = std::env::home_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+                .join("Documents")
+                .join("horizon-text-input-panic.txt");
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = file.write_all(format!("{stamp} {what}: {message}\n").as_bytes());
+            }
+        }
+    }
+
     /// Send an `Ime` event to the game.
     fn emit_ime(&self, ime: Ime) {
         let Some(window) = self.window() else { return };
-        app_state::handle_nonuser_event(
-            MainThreadMarker::from(self),
-            EventWrapper::StaticEvent(Event::WindowEvent {
-                window_id: RootWindowId(window.id()),
-                event: WindowEvent::Ime(ime),
-            }),
-        );
+        let window_id = RootWindowId(window.id());
+        self.guarded("ime event", |view| {
+            app_state::handle_nonuser_event(
+                MainThreadMarker::from(view),
+                EventWrapper::StaticEvent(Event::WindowEvent {
+                    window_id,
+                    event: WindowEvent::Ime(ime.clone()),
+                }),
+            );
+        });
     }
 
     /// The composition (marked) text, which is the view's whole
@@ -1147,79 +1173,72 @@ impl WinitView {
     fn handle_insert_text(&self, text: &NSString) {
         let Some(window) = self.window() else { return };
         let window_id = RootWindowId(window.id());
-        let mtm = MainThreadMarker::from(self);
         let text = text.to_string();
         if let Some(committed) = super::hardware_keyboard::multiline_commit(&text) {
             if self.ivars().ime_allowed.get() {
-                app_state::handle_nonuser_event(
-                    mtm,
-                    EventWrapper::StaticEvent(Event::WindowEvent {
-                        window_id,
-                        event: WindowEvent::Ime(Ime::Commit(committed)),
-                    }),
-                );
+                self.emit_ime(Ime::Commit(committed));
             }
             return;
         }
-        app_state::handle_nonuser_events(
-            mtm,
-            super::hardware_keyboard::insert_text_keys(&text)
-                .into_iter()
-                .flat_map(|(physical_key, logical_key)| {
-                    let text = match &logical_key {
-                        Key::Character(text) => Some(text.clone()),
-                        _ => None,
-                    };
-                    [ElementState::Pressed, ElementState::Released].map(|state| {
-                        EventWrapper::StaticEvent(Event::WindowEvent {
-                            window_id,
-                            event: WindowEvent::KeyboardInput {
-                                event: KeyEvent {
-                                    text: if state == ElementState::Pressed {
-                                        text.clone()
-                                    } else {
-                                        None
-                                    },
-                                    state,
-                                    location: KeyLocation::Standard,
-                                    repeat: false,
-                                    logical_key: logical_key.clone(),
-                                    physical_key,
-                                    platform_specific: KeyEventExtra {},
+        let events: Vec<EventWrapper> = super::hardware_keyboard::insert_text_keys(&text)
+            .into_iter()
+            .flat_map(|(physical_key, logical_key)| {
+                let text = match &logical_key {
+                    Key::Character(text) => Some(text.clone()),
+                    _ => None,
+                };
+                [ElementState::Pressed, ElementState::Released].map(|state| {
+                    EventWrapper::StaticEvent(Event::WindowEvent {
+                        window_id,
+                        event: WindowEvent::KeyboardInput {
+                            event: KeyEvent {
+                                text: if state == ElementState::Pressed {
+                                    text.clone()
+                                } else {
+                                    None
                                 },
-                                is_synthetic: false,
-                                device_id: DEVICE_ID,
+                                state,
+                                location: KeyLocation::Standard,
+                                repeat: false,
+                                logical_key: logical_key.clone(),
+                                physical_key,
+                                platform_specific: KeyEventExtra {},
                             },
-                        })
+                            is_synthetic: false,
+                            device_id: DEVICE_ID,
+                        },
                     })
-                }),
-        );
+                })
+            })
+            .collect();
+        self.guarded("insert text", |view| {
+            app_state::handle_nonuser_events(MainThreadMarker::from(view), events);
+        });
     }
 
     fn handle_delete_backward(&self) {
         let Some(window) = self.window() else { return };
         let window_id = RootWindowId(window.id());
-        let mtm = MainThreadMarker::from(self);
-        app_state::handle_nonuser_events(
-            mtm,
-            [ElementState::Pressed, ElementState::Released].map(|state| {
-                EventWrapper::StaticEvent(Event::WindowEvent {
-                    window_id,
-                    event: WindowEvent::KeyboardInput {
-                        device_id: DEVICE_ID,
-                        event: KeyEvent {
-                            state,
-                            logical_key: Key::Named(NamedKey::Backspace),
-                            physical_key: PhysicalKey::Code(KeyCode::Backspace),
-                            platform_specific: KeyEventExtra {},
-                            repeat: false,
-                            location: KeyLocation::Standard,
-                            text: None,
-                        },
-                        is_synthetic: false,
+        let events = [ElementState::Pressed, ElementState::Released].map(|state| {
+            EventWrapper::StaticEvent(Event::WindowEvent {
+                window_id,
+                event: WindowEvent::KeyboardInput {
+                    device_id: DEVICE_ID,
+                    event: KeyEvent {
+                        state,
+                        logical_key: Key::Named(NamedKey::Backspace),
+                        physical_key: PhysicalKey::Code(KeyCode::Backspace),
+                        platform_specific: KeyEventExtra {},
+                        repeat: false,
+                        location: KeyLocation::Standard,
+                        text: None,
                     },
-                })
-            }),
-        );
+                    is_synthetic: false,
+                },
+            })
+        });
+        self.guarded("delete backward", |view| {
+            app_state::handle_nonuser_events(MainThreadMarker::from(view), events);
+        });
     }
 }

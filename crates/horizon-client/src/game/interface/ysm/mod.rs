@@ -11,10 +11,13 @@
 //! `horizon_ysm`'s; the frame conversion and texture resampling are
 //! in `build`; the settings are in `settings`.
 //!
-//! Stage 1 limits, from the design: the texture goes through a skin
-//! slot at 64×64 (so a pack competes for skin slots and is squashed
-//! to that size), a replaced body draws no armour or layers, and the
+//! Stage 1 limits, from the design: the texture is patched into a
+//! reserved atlas region at its own resolution (resampled only past
+//! 512 texels), a replaced body draws no armour or layers, and the
 //! clips are idle/walk/run with the head following the look angles.
+//!
+//! A pack may also be dropped into the folder as a `.zip`: it is
+//! unpacked into a subfolder named after it on load.
 
 mod build;
 mod settings;
@@ -40,6 +43,8 @@ struct LoadedPack {
     tree: Part,
     bind: HashMap<String, [f32; 9]>,
     rgba: Vec<u8>,
+    /// The texture's size in texels, at its own resolution.
+    texture_size: (u32, u32),
 }
 
 #[derive(Default)]
@@ -77,7 +82,10 @@ pub(super) fn register() -> Result<(), horizon_hooks::TooLate> {
 /// Collect a pack's files from a folder tree, the prototype loader's
 /// rule: the root is the pack when it holds `ysm.json` or a geometry
 /// file within one level; otherwise the first first-level folder
-/// (sorted) that holds geometry is. Files are classified by suffix.
+/// (sorted) that holds geometry is. Files are classified by suffix,
+/// or by content for plain `.json` names (the format's own layout
+/// names its geometry `main.json` and its arm model `arm.json`, with
+/// no suffix to go by); macOS zip junk (`__MACOSX`, `._*`) is ignored.
 fn collect_pack(dir: &Path) -> Result<PackInput, String> {
     fn walk(dir: &Path, base: &Path, depth: usize, out: &mut Vec<String>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -97,8 +105,40 @@ fn collect_pack(dir: &Path) -> Result<PackInput, String> {
     }
     let mut all = Vec::new();
     walk(dir, dir, 0, &mut all);
+    all.retain(|rel| {
+        !rel.split('/')
+            .any(|part| part == "__MACOSX" || part.starts_with("._"))
+    });
     all.sort();
-    let is_geo = |rel: &str| rel.to_ascii_lowercase().ends_with(".geo.json");
+    let is_geo_name = |rel: &str| {
+        let lower = rel.to_ascii_lowercase();
+        lower.ends_with(".geo.json") || lower.ends_with(".geometry.json")
+    };
+    // Classify plain `.json` files by content, as the format itself
+    // does: a geometry holds `minecraft:geometry`, an animation file
+    // holds `animations`.
+    let contains = |bytes: &[u8], needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    let mut content_geo: Vec<String> = Vec::new();
+    let mut content_anim: Vec<String> = Vec::new();
+    for rel in &all {
+        let lower = rel.to_ascii_lowercase();
+        if !lower.ends_with(".json")
+            || is_geo_name(rel)
+            || lower.ends_with(".animation.json")
+            || lower.rsplit('/').next() == Some("ysm.json")
+        {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(dir.join(rel)) else {
+            continue;
+        };
+        if contains(&bytes, b"minecraft:geometry") {
+            content_geo.push(rel.clone());
+        } else if contains(&bytes, b"\"animations\"") {
+            content_anim.push(rel.clone());
+        }
+    }
+    let is_geo = |rel: &str| is_geo_name(rel) || content_geo.iter().any(|r| r == rel);
     let depth = |rel: &str| rel.matches('/').count();
     let root_is_pack =
         all.iter().any(|r| r == "ysm.json") || all.iter().any(|r| is_geo(r) && depth(r) <= 1);
@@ -132,11 +172,11 @@ fn collect_pack(dir: &Path) -> Result<PackInput, String> {
         let read = || std::fs::read(dir.join(rel));
         if lower.ends_with(".ysm") {
             input.has_ysm = true;
-        } else if is_geo(name) {
+        } else if is_geo(rel) {
             input
                 .geo_files
                 .push((name.to_string(), read().map_err(|e| e.to_string())?));
-        } else if lower.ends_with(".animation.json") {
+        } else if lower.ends_with(".animation.json") || content_anim.iter().any(|r| r == rel) {
             input
                 .anim_files
                 .push((name.to_string(), read().map_err(|e| e.to_string())?));
@@ -148,11 +188,100 @@ fn collect_pack(dir: &Path) -> Result<PackInput, String> {
             input.ysm_json = Some(read().map_err(|e| e.to_string())?);
         }
     }
+    // The parser uses the first geometry: the body model comes
+    // first — `main` by the format's naming convention, then any
+    // other geometry, then the first-person arm model, which stage
+    // 1 does not draw.
+    input.geo_files.sort_by_key(|(name, _)| {
+        let stem = name
+            .rsplit('/')
+            .next()
+            .unwrap_or(name)
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if stem == "main" {
+            0
+        } else if stem == "arm" || stem.ends_with("_arm") {
+            2
+        } else {
+            1
+        }
+    });
     Ok(input)
 }
 
 /// Load one pack on the worker thread: parse, convert, resample.
+/// Unpack any `.zip` dropped into the pack folder into a subfolder
+/// named after it, so a pack can be dropped in as the zip it was
+/// shared as. A subfolder that already exists is left alone; a zip
+/// that fails to unpack is taken back out and skipped, and the pack
+/// search reports what it found, as before.
+fn unpack_pack_zips(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut zips: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        })
+        .collect();
+    zips.sort();
+    for zip_path in zips {
+        let Some(stem) = zip_path.file_stem() else {
+            continue;
+        };
+        let target = dir.join(stem);
+        if target.exists() {
+            continue;
+        }
+        if let Err(e) = unpack_zip(&zip_path, &target) {
+            log::warn!("YSM models: could not unpack {}: {e}", zip_path.display());
+            // A half-unpacked pack would shadow the zip on the next
+            // attempt; take it back out.
+            let _ = std::fs::remove_dir_all(&target);
+        }
+    }
+}
+
+fn unpack_zip(zip_path: &Path, target: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
+    // A pack is small; the cap only stops a zip that unpacks forever.
+    const MAX_UNPACKED: u64 = 256 << 20;
+    let mut written: u64 = 0;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        if entry.is_dir() || entry.is_symlink() {
+            continue;
+        }
+        // `enclosed_name` rejects absolute paths and `..` escapes.
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let out_path = target.join(rel);
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
+        written += std::io::copy(&mut entry.take(MAX_UNPACKED - written + 1), &mut out)
+            .map_err(|e| e.to_string())?;
+        if written > MAX_UNPACKED {
+            return Err("the zip unpacks to more than 256 MiB".into());
+        }
+    }
+    Ok(())
+}
+
 fn load_pack(dir: &Path) -> Result<LoadedPack, String> {
+    unpack_pack_zips(dir);
     let input = collect_pack(dir)?;
     let parsed = horizon_ysm::parse_pack(&input)?;
     for warning in &parsed.warnings {
@@ -161,7 +290,7 @@ fn load_pack(dir: &Path) -> Result<LoadedPack, String> {
     let Some(png) = parsed.texture_png.as_deref() else {
         return Err("the pack has no texture PNG".into());
     };
-    let Some(rgba) = build::texture_64(png) else {
+    let Some((rgba, texture_w, texture_h)) = build::texture_rgba(png) else {
         return Err(format!(
             "the pack texture {} does not decode",
             parsed.texture_name.as_deref().unwrap_or("?")
@@ -183,6 +312,7 @@ fn load_pack(dir: &Path) -> Result<LoadedPack, String> {
         tree,
         bind,
         rgba,
+        texture_size: (texture_w, texture_h),
     })
 }
 
@@ -193,7 +323,7 @@ impl Game<'_> {
 
     /// Once a frame (from `client_hooks_frame`): take a finished
     /// load, start one when the switch asks for it, and keep the
-    /// pack texture in its skin slot.
+    /// pack texture in the atlas.
     pub(super) fn ysm_frame(&mut self) {
         if !cfg!(feature = "horizon-extras") {
             return;
@@ -240,12 +370,48 @@ impl Game<'_> {
             }
         }
         // The atlas drops sprites it stops seeing; re-store the
-        // texture whenever its slot is gone.
+        // texture whenever its sprite is gone.
         if let Some(pack) = self.ysm_pack()
             && !self.gui.atlas.sprites.contains_key(TEXTURE_LOCATION)
         {
-            self.store_skin(TEXTURE_LOCATION.to_owned(), pack.rgba.clone());
+            self.store_ysm_texture(&pack);
         }
+    }
+
+    /// Patch the pack texture into the atlas region reserved for it
+    /// (`hud::YSM_MODEL_SPRITE`) at its own resolution, and register
+    /// the sprite the draw reads, covering exactly the texture's
+    /// texels within the region.
+    fn store_ysm_texture(&mut self, pack: &LoadedPack) {
+        let Some(region) = self
+            .gui
+            .atlas
+            .sprites
+            .get(horizon_client::hud::YSM_MODEL_SPRITE)
+            .copied()
+        else {
+            return;
+        };
+        let (atlas_w, atlas_h) = (self.gui.atlas.width as f32, self.gui.atlas.height as f32);
+        let (tw, th) = pack.texture_size;
+        self.gui.atlas.sprites.insert(
+            TEXTURE_LOCATION.to_owned(),
+            horizon_client::hud::Rect {
+                u0: region.u0,
+                v0: region.v0,
+                u1: region.u0 + tw as f32 / atlas_w,
+                v1: region.v0 + th as f32 / atlas_h,
+                w: tw,
+                h: th,
+            },
+        );
+        self.map_patches.push(horizon_client::font::Patch {
+            x: (region.u0 * atlas_w).round() as u32,
+            y: (region.v0 * atlas_h).round() as u32,
+            width: tw,
+            height: th,
+            rgba: pack.rgba.clone(),
+        });
     }
 
     /// Draw `m` with the loaded pack instead of the vanilla player
@@ -356,5 +522,59 @@ impl Game<'_> {
             out,
         );
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    /// A pack dropped into the folder as a zip is unpacked on load
+    /// and found by the pack search.
+    #[test]
+    fn zip_pack_is_unpacked_and_found() {
+        let dir = std::env::temp_dir().join(format!("horizon-ysm-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("sample.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::write::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("ysm.json", options).unwrap();
+            writer.write_all(b"{}").unwrap();
+            writer.start_file("model.geo.json", options).unwrap();
+            writer.write_all(b"{}").unwrap();
+            writer.finish().unwrap();
+        }
+        unpack_pack_zips(&dir);
+        let input = collect_pack(&dir).unwrap();
+        assert_eq!(input.geo_files.len(), 1);
+        assert!(input.geo_files[0].0.ends_with("model.geo.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The format's own layout — geometry in a plain `main.json`,
+    /// the arm model beside it, macOS zip junk alongside — is
+    /// classified by content, with the body geometry first.
+    #[test]
+    fn plain_json_layout_is_classified_by_content() {
+        let dir = std::env::temp_dir().join(format!("horizon-ysm-test2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("__MACOSX")).unwrap();
+        let geo = br#"{"format_version":"1.12.0","minecraft:geometry":[]}"#;
+        std::fs::write(dir.join("arm.json"), geo).unwrap();
+        std::fs::write(dir.join("main.json"), geo).unwrap();
+        std::fs::write(dir.join("main.animation.json"), br#"{"animations":{}}"#).unwrap();
+        std::fs::write(dir.join("skin.png"), b"png").unwrap();
+        std::fs::write(dir.join("__MACOSX/._skin.png"), b"junk").unwrap();
+        let input = collect_pack(&dir).unwrap();
+        assert_eq!(input.geo_files.len(), 2);
+        assert!(input.geo_files[0].0.ends_with("main.json"));
+        assert_eq!(input.anim_files.len(), 1);
+        assert_eq!(input.png_files.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

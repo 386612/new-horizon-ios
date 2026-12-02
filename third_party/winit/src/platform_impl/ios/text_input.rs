@@ -13,7 +13,21 @@ use objc2::rc::Retained;
 use objc2::runtime::NSObjectProtocol;
 use objc2::{declare_class, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_foundation::{MainThreadMarker, NSObject};
-use objc2_ui_kit::{UITextPosition, UITextRange};
+use objc2_ui_kit::{
+    UITextDirection, UITextGranularity, UITextInputTokenizer, UITextPosition, UITextRange,
+};
+
+/// The main-thread marker for the current thread. Every caller is a
+/// UIKit callback or a method one reached, so the marker always
+/// exists; the unchecked fallback only keeps a surprise from becoming
+/// a panic inside a text-input callback.
+fn mtm() -> MainThreadMarker {
+    MainThreadMarker::new().unwrap_or_else(|| {
+        // SAFETY: As documented above, these types are only ever
+        // touched from UIKit's main-thread text-input callbacks.
+        unsafe { MainThreadMarker::new_unchecked() }
+    })
+}
 
 declare_class!(
     pub(crate) struct WinitTextPosition;
@@ -32,10 +46,7 @@ declare_class!(
 
 impl WinitTextPosition {
     pub(crate) fn new(offset: isize) -> Retained<Self> {
-        let this = MainThreadMarker::new()
-            .expect("text positions are made on the main thread")
-            .alloc()
-            .set_ivars(Cell::new(offset));
+        let this = mtm().alloc().set_ivars(Cell::new(offset));
         unsafe { msg_send_id![super(this), init] }
     }
 
@@ -80,10 +91,7 @@ declare_class!(
 
 impl WinitTextRange {
     pub(crate) fn new(start: isize, end: isize) -> Retained<Self> {
-        let this = MainThreadMarker::new()
-            .expect("text ranges are made on the main thread")
-            .alloc()
-            .set_ivars((Cell::new(start), Cell::new(end)));
+        let this = mtm().alloc().set_ivars((Cell::new(start), Cell::new(end)));
         unsafe { msg_send_id![super(this), init] }
     }
 
@@ -139,8 +147,92 @@ pub(crate) fn utf16_to_byte(s: &str, utf16_offset: isize) -> usize {
     bytes.min(s.len())
 }
 
-/// The UTF-16 offset in `s` for a byte offset, which must land on a
-/// character boundary (every caller passes one this module produced).
+/// The UTF-16 offset in `s` for a byte offset. Counts whole
+/// characters, so a mid-character offset reads as just past that
+/// character instead of slicing the string at a non-boundary.
 pub(crate) fn byte_to_utf16(s: &str, byte_offset: usize) -> isize {
-    utf16_len(&s[..byte_offset.min(s.len())])
+    let mut units = 0;
+    let mut bytes = 0;
+    for c in s.chars() {
+        if bytes >= byte_offset {
+            break;
+        }
+        bytes += c.len_utf8();
+        units += c.len_utf16() as isize;
+    }
+    units
+}
+
+declare_class!(
+    /// The view's `UITextInputTokenizer`: a minimal tokenizer over the
+    /// composition-only document, instead of a
+    /// `UITextInputStringTokenizer` reaching back into the view's
+    /// position methods in ways this backend cannot exercise off a
+    /// device. Every offset is a boundary, nothing sits inside a text
+    /// unit, and a boundary walk stays where it started.
+    pub(crate) struct WinitTextTokenizer;
+
+    unsafe impl ClassType for WinitTextTokenizer {
+        type Super = NSObject;
+        type Mutability = mutability::MainThreadOnly;
+        const NAME: &'static str = "WinitTextTokenizer";
+    }
+
+    impl DeclaredClass for WinitTextTokenizer {
+        type Ivars = ();
+    }
+
+    unsafe impl NSObjectProtocol for WinitTextTokenizer {}
+
+    unsafe impl UITextInputTokenizer for WinitTextTokenizer {
+        #[method_id(rangeEnclosingPosition:withGranularity:inDirection:)]
+        fn range_enclosing_position_with_granularity_in_direction(
+            &self,
+            position: &UITextPosition,
+            _granularity: UITextGranularity,
+            _direction: UITextDirection,
+        ) -> Option<Retained<UITextRange>> {
+            let offset = position_offset(position);
+            let range = WinitTextRange::new(offset, offset);
+            Some(unsafe { Retained::cast(range) })
+        }
+
+        #[method(isPosition:atBoundary:inDirection:)]
+        fn is_position_at_boundary_in_direction(
+            &self,
+            _position: &UITextPosition,
+            _granularity: UITextGranularity,
+            _direction: UITextDirection,
+        ) -> bool {
+            true
+        }
+
+        #[method_id(positionFromPosition:toBoundary:inDirection:)]
+        fn position_from_position_to_boundary_in_direction(
+            &self,
+            position: &UITextPosition,
+            _granularity: UITextGranularity,
+            _direction: UITextDirection,
+        ) -> Option<Retained<UITextPosition>> {
+            let position = WinitTextPosition::new(position_offset(position));
+            Some(unsafe { Retained::cast(position) })
+        }
+
+        #[method(isPosition:withinTextUnit:inDirection:)]
+        fn is_position_within_text_unit_in_direction(
+            &self,
+            _position: &UITextPosition,
+            _granularity: UITextGranularity,
+            _direction: UITextDirection,
+        ) -> bool {
+            false
+        }
+    }
+);
+
+impl WinitTextTokenizer {
+    pub(crate) fn new() -> Retained<Self> {
+        let this = mtm().alloc().set_ivars(());
+        unsafe { msg_send_id![super(this), init] }
+    }
 }
