@@ -15,6 +15,8 @@
 //! reserved atlas region at its own resolution (resampled only past
 //! 512 texels), a replaced body draws no armour or layers, and the
 //! clips are idle/walk/run with the head following the look angles.
+//! Clips named `parallel…` layer over the main clip, as the format
+//! intends (form switches, blinking, head-driven sway).
 //!
 //! A pack may also be dropped into the folder as a `.zip`: it is
 //! unpacked into a subfolder named after it on load.
@@ -316,6 +318,18 @@ fn load_pack(dir: &Path) -> Result<LoadedPack, String> {
     })
 }
 
+/// Whether an animation is one of the format's parallel clips
+/// (`parallel1`, `pre_parallel0`, …): layers over the main clip
+/// rather than a state of their own.
+fn is_parallel(anim_name: &str) -> bool {
+    anim_name
+        .rsplit('.')
+        .next()
+        .unwrap_or(anim_name)
+        .to_lowercase()
+        .contains("parallel")
+}
+
 impl Game<'_> {
     fn ysm_pack(&self) -> Option<Arc<LoadedPack>> {
         self.ysm.inner.lock().ok()?.pack.clone()
@@ -465,6 +479,16 @@ impl Game<'_> {
             .iter()
             .find(|a| a.state == state)
             .or_else(|| pack.model.anims.iter().find(|a| a.state == "idle"));
+        let base_ctx = AnimCtx {
+            anim_time: 0.0,
+            life_time: s.age / 20.0,
+            dist_moved: s.pos,
+            health: m.health,
+            max_health: m.attrs.max_health,
+            head_yaw: s.y_rot,
+            head_pitch: s.x_rot,
+            close_eyes: 0.0,
+        };
         let (t, ctx) = match clip {
             Some(clip) => {
                 let t = clip.local_time(elapsed / 20.0);
@@ -472,19 +496,11 @@ impl Game<'_> {
                     t,
                     AnimCtx {
                         anim_time: t,
-                        life_time: s.age / 20.0,
-                        dist_moved: s.pos,
+                        ..base_ctx
                     },
                 )
             }
-            None => (
-                0.0,
-                AnimCtx {
-                    anim_time: 0.0,
-                    life_time: s.age / 20.0,
-                    dist_moved: s.pos,
-                },
-            ),
+            None => (0.0, base_ctx),
         };
         let mut poses: HashMap<&str, [f32; 9]> = HashMap::with_capacity(pack.bind.len());
         for (name, bind) in &pack.bind {
@@ -508,6 +524,30 @@ impl Game<'_> {
                 pose[4] += s.y_rot.to_radians();
             }
             poses.insert(name.as_str(), pose);
+        }
+        // Parallel clips layer over the main clip — form switches
+        // that scale one form away, blinking, head-driven sway:
+        // their offsets add and their scales multiply.
+        for pclip in pack.model.anims.iter().filter(|a| is_parallel(&a.name)) {
+            let pt = pclip.local_time(elapsed / 20.0);
+            let pctx = AnimCtx {
+                anim_time: pt,
+                ..ctx
+            };
+            for (name, pose) in poses.iter_mut() {
+                let (pos, rot, scale) = pclip.pose(name, pt, &pctx);
+                let pos = build::conv_offset(pos);
+                let rot = build::conv_rot(rot);
+                pose[0] += pos[0];
+                pose[1] += pos[1];
+                pose[2] += pos[2];
+                pose[3] += rot[0].to_radians();
+                pose[4] += rot[1].to_radians();
+                pose[5] += rot[2].to_radians();
+                pose[6] *= scale[0];
+                pose[7] *= scale[1];
+                pose[8] *= scale[2];
+            }
         }
         let pose_for = |p: &Part| poses.get(p.name.as_str()).copied().unwrap_or(p.pose);
         let base = render::base_transform(m, alpha, camera);

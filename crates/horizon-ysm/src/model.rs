@@ -15,37 +15,149 @@ pub enum Query {
 }
 
 /// One keyframe component after Molang reduction by the parser.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum KeyVal {
     C(f32),
     Q(Query, f32, f32), // scale * query + offset
+    /// A general expression the affine reduction could not hold
+    /// (comparisons, ternaries, the health and head queries the
+    /// parallel clips gate on).
+    Expr(Expr),
+}
+
+/// A Molang expression tree: the subset the pack parser accepts
+/// beyond the affine forms — arithmetic, comparisons (1.0 / 0.0),
+/// and ternaries over the animation context's values.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expr {
+    Num(f32),
+    AnimTime,
+    LifeTime,
+    DistMoved,
+    Health,
+    MaxHealth,
+    HeadYaw,
+    HeadPitch,
+    CloseEyes,
+    Neg(Box<Expr>),
+    Bin(BinOp, Box<Expr>, Box<Expr>),
+    Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+}
+
+impl Expr {
+    pub fn eval(&self, ctx: &AnimCtx) -> f32 {
+        match self {
+            Expr::Num(v) => *v,
+            Expr::AnimTime => ctx.anim_time,
+            Expr::LifeTime => ctx.life_time,
+            Expr::DistMoved => ctx.dist_moved,
+            Expr::Health => ctx.health,
+            Expr::MaxHealth => ctx.max_health,
+            Expr::HeadYaw => ctx.head_yaw,
+            Expr::HeadPitch => ctx.head_pitch,
+            Expr::CloseEyes => ctx.close_eyes,
+            Expr::Neg(e) => -e.eval(ctx),
+            Expr::Bin(op, a, b) => {
+                let (a, b) = (a.eval(ctx), b.eval(ctx));
+                match op {
+                    BinOp::Add => a + b,
+                    BinOp::Sub => a - b,
+                    BinOp::Mul => a * b,
+                    BinOp::Div => a / b,
+                    BinOp::Mod => a % b,
+                    BinOp::Lt => f32::from(a < b),
+                    BinOp::Le => f32::from(a <= b),
+                    BinOp::Gt => f32::from(a > b),
+                    BinOp::Ge => f32::from(a >= b),
+                    BinOp::Eq => f32::from(a == b),
+                    BinOp::Ne => f32::from(a != b),
+                }
+            }
+            Expr::Ternary(cond, then, els) => {
+                if cond.eval(ctx) != 0.0 {
+                    then.eval(ctx)
+                } else {
+                    els.eval(ctx)
+                }
+            }
+        }
+    }
 }
 
 /// Animation clock values the Molang subset reads.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct AnimCtx {
     pub anim_time: f32,
     pub life_time: f32,
     pub dist_moved: f32,
+    /// The wearer's current and maximum health (`query.health`,
+    /// `query.max_health`); parallel clips gate form switches on
+    /// their ratio.
+    pub health: f32,
+    pub max_health: f32,
+    /// The wearer's look angles in degrees (`ysm.head_yaw`,
+    /// `ysm.head_pitch`).
+    pub head_yaw: f32,
+    pub head_pitch: f32,
+    /// 1.0 while the wearer's eyes are closed (`ysm.is_close_eyes`).
+    pub close_eyes: f32,
+}
+
+impl Default for AnimCtx {
+    /// Full health and a level gaze: the state a freshly drawn
+    /// wearer is in, and the safe reading of every gate.
+    fn default() -> Self {
+        Self {
+            anim_time: 0.0,
+            life_time: 0.0,
+            dist_moved: 0.0,
+            health: 1.0,
+            max_health: 1.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            close_eyes: 0.0,
+        }
+    }
 }
 
 impl KeyVal {
-    pub fn eval(self, ctx: &AnimCtx) -> f32 {
+    pub fn eval(&self, ctx: &AnimCtx) -> f32 {
         match self {
-            KeyVal::C(v) => v,
+            KeyVal::C(v) => *v,
             KeyVal::Q(q, scale, offset) => {
                 let base = match q {
                     Query::AnimTime => ctx.anim_time,
                     Query::LifeTime => ctx.life_time,
                     Query::DistMoved => ctx.dist_moved,
                 };
-                scale * base + offset
+                *scale * base + *offset
+            }
+            KeyVal::Expr(e) => {
+                let v = e.eval(ctx);
+                // A gate over a missing value (a zero max health in
+                // a hand-built context) must not poison the pose.
+                if v.is_nan() { 0.0 } else { v }
             }
         }
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Key {
     pub t: f32,
     pub v: [KeyVal; 3],

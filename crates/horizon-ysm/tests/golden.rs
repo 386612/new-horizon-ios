@@ -143,3 +143,97 @@ fn a_pack_without_geometry_is_refused() {
     };
     assert!(parse_pack(&input).is_err());
 }
+
+/// A two-form pack in miniature: the geometry carries a humanoid
+/// root and a fox root, and the `parallel1` clip hides one or the
+/// other behind a health gate — the shape real packs switch forms
+/// with.
+fn two_form_input() -> PackInput {
+    let geo = br#"{
+        "format_version": "1.12.0",
+        "minecraft:geometry": [{
+            "description": {"identifier": "geometry.two_form", "texture_width": 16, "texture_height": 16},
+            "bones": [
+                {"name": "AllBody", "pivot": [0, 0, 0],
+                 "cubes": [{"origin": [0, 0, 0], "size": [1, 1, 1], "uv": [0, 0]}]},
+                {"name": "FOX", "pivot": [0, 0, 0],
+                 "cubes": [{"origin": [0, 0, 0], "size": [1, 1, 1], "uv": [0, 0]}]}
+            ]
+        }]
+    }"#;
+    let anim = br#"{
+        "format_version": "1.10.0",
+        "animations": {
+            "parallel1": {
+                "loop": true,
+                "bones": {
+                    "AllBody": {"scale": "(query.health/query.max_health)<0.2?0:1"},
+                    "FOX": {"scale": "(query.health/query.max_health)<0.2?1:0"}
+                }
+            },
+            "parallel2": {
+                "loop": true,
+                "bones": {
+                    "AllBody": {"rotation": [0, "ysm.head_yaw/180", 0]}
+                }
+            }
+        }
+    }"#;
+    PackInput {
+        ysm_json: None,
+        geo_files: vec![("model.geo.json".to_owned(), geo.to_vec())],
+        anim_files: vec![("model.animation.json".to_owned(), anim.to_vec())],
+        png_files: Vec::new(),
+        has_ysm: false,
+    }
+}
+
+#[test]
+fn a_parallel_health_gate_switches_forms() {
+    let parsed = parse_pack(&two_form_input()).expect("the two-form pack parses");
+    let gate = parsed
+        .model
+        .anims
+        .iter()
+        .find(|a| a.name == "parallel1")
+        .expect("the parallel clip is there");
+    let full = horizon_ysm::model::AnimCtx {
+        health: 20.0,
+        max_health: 20.0,
+        ..Default::default()
+    };
+    let (_, _, body) = gate.pose("AllBody", 0.0, &full);
+    let (_, _, fox) = gate.pose("FOX", 0.0, &full);
+    assert_eq!(body, [1.0, 1.0, 1.0], "full health keeps the humanoid form");
+    assert_eq!(fox, [0.0, 0.0, 0.0], "full health hides the fox form");
+    let hurt = horizon_ysm::model::AnimCtx {
+        health: 3.0,
+        max_health: 20.0,
+        ..Default::default()
+    };
+    let (_, _, body) = gate.pose("AllBody", 0.0, &hurt);
+    let (_, _, fox) = gate.pose("FOX", 0.0, &hurt);
+    assert_eq!(
+        body,
+        [0.0, 0.0, 0.0],
+        "under 20% health hides the humanoid form"
+    );
+    assert_eq!(fox, [1.0, 1.0, 1.0], "under 20% health keeps the fox form");
+}
+
+#[test]
+fn a_parallel_head_expression_evaluates() {
+    let parsed = parse_pack(&two_form_input()).expect("the two-form pack parses");
+    let sway = parsed
+        .model
+        .anims
+        .iter()
+        .find(|a| a.name == "parallel2")
+        .expect("the parallel clip is there");
+    let ctx = horizon_ysm::model::AnimCtx {
+        head_yaw: 90.0,
+        ..Default::default()
+    };
+    let (_, rot, _) = sway.pose("AllBody", 0.0, &ctx);
+    assert_eq!(rot, [0.0, 0.5, 0.0], "ysm.head_yaw/180 at a 90-degree yaw");
+}

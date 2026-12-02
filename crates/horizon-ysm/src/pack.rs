@@ -14,7 +14,8 @@
 use serde_json::Value;
 
 use crate::model::{
-    DynAnim, DynBone, DynCube, DynCubeUv, DynModel, DynTrack, FaceUv, Key, KeyVal, Query,
+    BinOp, DynAnim, DynBone, DynCube, DynCubeUv, DynModel, DynTrack, Expr, FaceUv, Key, KeyVal,
+    Query,
 };
 
 /// The files of one candidate pack, already collected (and sorted by
@@ -86,9 +87,10 @@ fn as_f32(v: &Value) -> Option<f32> {
 
 // ---------------------------------------------------------------- Molang
 
-/// The converter's `molang_to_keyval`: a component becomes a constant
-/// or a linear form of one supported query; anything else becomes 0
-/// with a warning.
+/// The converter's `molang_to_keyval`: a component becomes a constant,
+/// a linear form of one supported query, or a general expression
+/// over the supported queries; anything else becomes 0 with a
+/// warning.
 fn molang_to_keyval(expr: &Value, ctx: &str, warnings: &mut Vec<String>) -> KeyVal {
     if let Some(n) = as_f32(expr) {
         return KeyVal::C(n);
@@ -154,11 +156,10 @@ fn molang_to_keyval(expr: &Value, ctx: &str, warnings: &mut Vec<String>) -> KeyV
             if ok {
                 return KeyVal::Q(qtag, scale, offset);
             }
-            warnings.push(format!(
-                "{ctx}: molang {s:?} is outside the supported subset; using 0"
-            ));
-            return KeyVal::C(0.0);
         }
+    }
+    if let Some(expr) = parse_molang_expr(s) {
+        return KeyVal::Expr(expr);
     }
     warnings.push(format!(
         "{ctx}: molang {s:?} is outside the supported subset; using 0"
@@ -166,9 +167,201 @@ fn molang_to_keyval(expr: &Value, ctx: &str, warnings: &mut Vec<String>) -> KeyV
     KeyVal::C(0.0)
 }
 
+/// Parse the Molang subset beyond the affine forms into an
+/// expression tree: numbers, the clock / health / head queries,
+/// `+ - * / %`, comparisons, unary minus and ternaries — what the
+/// format's parallel clips gate and sway on. Anything else (calls,
+/// variables, other queries) is rejected, and the caller falls back
+/// to 0 with a warning, as before.
+fn parse_molang_expr(s: &str) -> Option<Expr> {
+    let mut parser = ExprParser {
+        bytes: s.as_bytes(),
+        pos: 0,
+    };
+    let expr = parser.ternary().ok()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return None;
+    }
+    Some(expr)
+}
+
+struct ExprParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl ExprParser<'_> {
+    fn skip_ws(&mut self) {
+        while self
+            .bytes
+            .get(self.pos)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn eat(&mut self, b: u8) -> bool {
+        if self.peek() == Some(b) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_str(&mut self, s: &str) -> bool {
+        self.skip_ws();
+        if self.bytes[self.pos..].starts_with(s.as_bytes()) {
+            self.pos += s.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn ternary(&mut self) -> Result<Expr, ()> {
+        let cond = self.comparison()?;
+        if self.eat(b'?') {
+            let then = self.ternary()?;
+            if !self.eat(b':') {
+                return Err(());
+            }
+            let els = self.ternary()?;
+            return Ok(Expr::Ternary(Box::new(cond), Box::new(then), Box::new(els)));
+        }
+        Ok(cond)
+    }
+
+    fn comparison(&mut self) -> Result<Expr, ()> {
+        let mut left = self.additive()?;
+        loop {
+            let op = if self.eat_str("<=") {
+                BinOp::Le
+            } else if self.eat_str(">=") {
+                BinOp::Ge
+            } else if self.eat_str("==") {
+                BinOp::Eq
+            } else if self.eat_str("!=") {
+                BinOp::Ne
+            } else if self.eat(b'<') {
+                BinOp::Lt
+            } else if self.eat(b'>') {
+                BinOp::Gt
+            } else {
+                break;
+            };
+            let right = self.additive()?;
+            left = Expr::Bin(op, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn additive(&mut self) -> Result<Expr, ()> {
+        let mut left = self.multiplicative()?;
+        loop {
+            let op = if self.eat(b'+') {
+                BinOp::Add
+            } else if self.eat(b'-') {
+                BinOp::Sub
+            } else {
+                break;
+            };
+            let right = self.multiplicative()?;
+            left = Expr::Bin(op, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn multiplicative(&mut self) -> Result<Expr, ()> {
+        let mut left = self.unary()?;
+        loop {
+            let op = if self.eat(b'*') {
+                BinOp::Mul
+            } else if self.eat(b'/') {
+                BinOp::Div
+            } else if self.eat(b'%') {
+                BinOp::Mod
+            } else {
+                break;
+            };
+            let right = self.unary()?;
+            left = Expr::Bin(op, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn unary(&mut self) -> Result<Expr, ()> {
+        if self.eat(b'-') {
+            return Ok(Expr::Neg(Box::new(self.unary()?)));
+        }
+        if self.eat(b'+') {
+            return self.unary();
+        }
+        self.primary()
+    }
+
+    fn primary(&mut self) -> Result<Expr, ()> {
+        match self.peek() {
+            Some(b'(') => {
+                self.pos += 1;
+                let expr = self.ternary()?;
+                if !self.eat(b')') {
+                    return Err(());
+                }
+                Ok(expr)
+            }
+            Some(c) if c.is_ascii_digit() || c == b'.' => {
+                let start = self.pos;
+                while self
+                    .bytes
+                    .get(self.pos)
+                    .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
+                {
+                    self.pos += 1;
+                }
+                std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|_| ())?
+                    .parse::<f32>()
+                    .map(Expr::Num)
+                    .map_err(|_| ())
+            }
+            Some(c) if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = self.pos;
+                while self
+                    .bytes
+                    .get(self.pos)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.')
+                {
+                    self.pos += 1;
+                }
+                let name = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| ())?;
+                match name.to_lowercase().as_str() {
+                    "query.anim_time" => Ok(Expr::AnimTime),
+                    "query.life_time" => Ok(Expr::LifeTime),
+                    "query.modified_distance_moved" => Ok(Expr::DistMoved),
+                    "query.health" => Ok(Expr::Health),
+                    "query.max_health" => Ok(Expr::MaxHealth),
+                    "ysm.head_yaw" => Ok(Expr::HeadYaw),
+                    "ysm.head_pitch" => Ok(Expr::HeadPitch),
+                    "ysm.is_close_eyes" => Ok(Expr::CloseEyes),
+                    _ => Err(()),
+                }
+            }
+            _ => Err(()),
+        }
+    }
+}
+
 fn vec3(value: &Value, ctx: &str, warnings: &mut Vec<String>) -> [KeyVal; 3] {
     if let Some(n) = as_f32(value) {
-        return [KeyVal::C(n); 3];
+        return [KeyVal::C(n), KeyVal::C(n), KeyVal::C(n)];
     }
     if let Some(list) = value.as_array()
         && list.len() == 3
@@ -179,10 +372,16 @@ fn vec3(value: &Value, ctx: &str, warnings: &mut Vec<String>) -> [KeyVal; 3] {
             molang_to_keyval(&list[2], ctx, warnings),
         ];
     }
+    if value.is_string() {
+        // A lone expression is the uniform value of all three
+        // components — how a scale gate is written.
+        let component = molang_to_keyval(value, ctx, warnings);
+        return [component.clone(), component.clone(), component];
+    }
     warnings.push(format!(
         "{ctx}: expected a 3-component value, got {value}; using 0"
     ));
-    [KeyVal::C(0.0); 3]
+    [KeyVal::C(0.0), KeyVal::C(0.0), KeyVal::C(0.0)]
 }
 
 fn plain_vec3(value: Option<&Value>, default: [f32; 3]) -> [f32; 3] {
