@@ -33,6 +33,9 @@ const TEXTURE_LOCATION: &str = "ysm/model";
 
 /// A loaded pack: everything a frame needs, built off-thread.
 struct LoadedPack {
+    /// The display name the settings page shows (`ysm.json`'s name,
+    /// else the geometry id).
+    name: String,
     model: DynModel,
     tree: Part,
     bind: HashMap<String, [f32; 9]>,
@@ -44,6 +47,9 @@ struct Inner {
     pack: Option<Arc<LoadedPack>>,
     loading: Option<mpsc::Receiver<Result<LoadedPack, String>>>,
     attempted: bool,
+    /// The switch's state last frame; turning it on retries a load
+    /// that already failed or never ran.
+    was_on: bool,
     /// Each player's current clip and the age it started at.
     states: HashMap<u32, (String, f32)>,
 }
@@ -167,7 +173,12 @@ fn load_pack(dir: &Path) -> Result<LoadedPack, String> {
         parsed.model.geometry_id,
         parsed.model.bones.len()
     );
+    let name = parsed
+        .meta_name
+        .clone()
+        .unwrap_or_else(|| parsed.model.geometry_id.clone());
     Ok(LoadedPack {
+        name,
         model: parsed.model,
         tree,
         bind,
@@ -195,19 +206,27 @@ impl Game<'_> {
             if let Some(rx) = &inner.loading {
                 match rx.try_recv() {
                     Ok(Ok(pack)) => {
+                        settings::set_status(settings::LoadStatus::Loaded(pack.name.clone()));
                         inner.pack = Some(Arc::new(pack));
                         inner.loading = None;
                     }
                     Ok(Err(e)) => {
                         log::warn!("YSM models: the pack did not load: {e}");
+                        settings::set_status(settings::LoadStatus::Failed(e));
                         inner.loading = None;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => inner.loading = None,
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
             }
-            if settings::on() && (!inner.attempted || reload) && inner.loading.is_none() {
+            let on = settings::on();
+            if on && !inner.was_on {
+                inner.attempted = false;
+            }
+            inner.was_on = on;
+            if on && (!inner.attempted || reload) && inner.loading.is_none() {
                 inner.attempted = true;
+                settings::set_status(settings::LoadStatus::Loading);
                 // The game folder is the process working directory,
                 // as the cosmetics read their folder.
                 let dir = std::env::current_dir()

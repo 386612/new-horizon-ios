@@ -9,6 +9,7 @@ mod hardware_mouse;
 mod monitor;
 mod notification_center;
 mod scene;
+mod text_input;
 mod view;
 mod view_controller;
 mod window;
