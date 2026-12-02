@@ -57,6 +57,9 @@ struct Inner {
     /// The switch's state last frame; turning it on retries a load
     /// that already failed or never ran.
     was_on: bool,
+    /// Whether the first draw of the current pack has been logged
+    /// (the parallel clips found and the bones they zero out).
+    draw_logged: bool,
     /// Each player's current clip and the age it started at.
     states: HashMap<u32, (String, f32)>,
 }
@@ -353,6 +356,7 @@ impl Game<'_> {
                         settings::set_status(settings::LoadStatus::Loaded(pack.name.clone()));
                         inner.pack = Some(Arc::new(pack));
                         inner.loading = None;
+                        inner.draw_logged = false;
                     }
                     Ok(Err(e)) => {
                         log::warn!("YSM models: the pack did not load: {e}");
@@ -548,6 +552,32 @@ impl Game<'_> {
                 pose[7] *= scale[1];
                 pose[8] *= scale[2];
             }
+        }
+        // Once per pack, log what the parallel clips did to the
+        // pose: which clips were found and which bones they scaled
+        // to zero (a hidden alternate form). The game log is the
+        // only window into a device build's behaviour here.
+        if let Ok(mut inner) = self.ysm.inner.lock()
+            && !inner.draw_logged
+        {
+            inner.draw_logged = true;
+            let parallels: Vec<&str> = pack
+                .model
+                .anims
+                .iter()
+                .filter(|a| is_parallel(&a.name))
+                .map(|a| a.name.as_str())
+                .collect();
+            let zeroed: Vec<&str> = poses
+                .iter()
+                .filter(|(_, p)| p[6] == 0.0 && p[7] == 0.0 && p[8] == 0.0)
+                .map(|(name, _)| *name)
+                .collect();
+            log::info!(
+                "YSM models: first draw: health {}/{} parallel clips {parallels:?} zero-scaled {zeroed:?}",
+                m.health,
+                m.attrs.max_health
+            );
         }
         let pose_for = |p: &Part| poses.get(p.name.as_str()).copied().unwrap_or(p.pose);
         let base = render::base_transform(m, alpha, camera);
