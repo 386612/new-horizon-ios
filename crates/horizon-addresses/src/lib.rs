@@ -28,8 +28,11 @@ pub const OFFICIAL_SERVER_STATUS: &str = "play.playhorizon.dev:24454";
 pub const WEBSITE: &str = "https://playhorizon.dev";
 
 /// Prepared files for mobile first-run setup. An explicit
-/// `HORIZON_GAME_FILES_URL` overrides this base.
-pub const GAME_FILES: &str = "https://cdn.gayfeet.lol/horizon/";
+/// `HORIZON_GAME_FILES_URL` overrides this base. The archive lives on
+/// this repository's `game-files` release (`<base>/<version>.zip`); the
+/// previous host no longer answers.
+pub const GAME_FILES: &str =
+    "https://github.com/386612/new-horizon-ios/releases/download/game-files/";
 
 /// Optional skins by name for offline players, with a legacy Mojang lookup as
 /// fallback. These are supplied to the engine by the official app's hooks.

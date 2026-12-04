@@ -11332,7 +11332,9 @@ pub(crate) fn run_with(
     options: Options,
     native: horizon_mod_package::runtime::Runtime,
 ) -> Result<()> {
+    crate::entry::boot_mark("run: enter");
     let mut options = Options::read(options)?;
+    crate::entry::boot_mark("run: options read");
     options.mods.native = Arc::new(native);
     // The PC half of a phone import: one command, one archive, no window, no GPU. It is the game's own
     // binary because it is the game that decides what the archive means (`horizon_client::import`), and
@@ -11579,6 +11581,7 @@ pub(crate) fn run_with(
             );
             game.settings.save(&Game::options_path());
         }
+        crate::entry::boot_mark("run: game built");
         run_event_loop(game)?;
     }
     Ok(())

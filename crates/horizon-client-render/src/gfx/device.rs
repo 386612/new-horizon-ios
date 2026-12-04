@@ -74,6 +74,26 @@ impl wgpu::rwh::HasDisplayHandle for WindowDisplay {
         wgpu::rwh::HasDisplayHandle::display_handle(&*self.0)
     }
 }
+/// iOS: create and drop a Metal adapter once, before the game starts.
+/// The first Metal device creation lazily loads the Metal framework
+/// (dyld fixups, stack probes); done later it happens deep inside the
+/// event loop on the main thread, whose stack is about 1 MiB, and the
+/// load overflows it (an `EXC_BAD_ACCESS` before the title screen).
+/// Here the stack is shallow, so the load is paid safely, once.
+#[cfg(target_os = "ios")]
+pub fn warm_up_metal() {
+    let instance = wgpu::Instance::new(instance_descriptor(
+        wgpu::Backends::METAL,
+        None,
+        false,
+        wgpu::Dx12Compiler::Fxc,
+    ));
+    let _ = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }));
+}
+
 /// The backends to open a device on, each tried in turn until one gives a
 /// device. `api` is the player's choice (`GraphicsApi::with_env` applied);
 /// `os` is `std::env::consts::OS`; `arch` the machine's (`horizon_system::machine_arch`), not the

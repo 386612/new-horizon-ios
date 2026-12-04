@@ -571,3 +571,46 @@ fn shader_packs_pass_the_game_s_own_check() {
     assert_eq!(Kind::Shader.extension(), Some("hshader"));
     assert!(open(&Kind::Shader).is_ok());
 }
+
+#[test]
+fn reads_the_mirror_index() {
+    // The community mirror's flat summary: one entry per project, its
+    // newest version only, files under `<mirror_base>/files/`.
+    let sha = "a".repeat(64);
+    let text = format!(
+        r#"{{
+  "generated_at": "2026-11-29 19:41 UTC",
+  "mirror_base": "https://mirror.example/mods",
+  "count": 2,
+  "mods": [
+    {{
+      "id": "cozy", "name": "Cozy", "kind": "mod",
+      "summary": "A content mod.", "authors": ["ann"],
+      "license": "MIT", "version": "1.0.0", "published": "2026-11-20",
+      "game": "26.3", "file": "cozy-1.0.0.hmod", "sha256": "{sha}",
+      "size": 1234, "runtime": "content", "status": "cached"
+    }},
+    {{
+      "id": "skins_3d", "name": "3D Skins", "kind": "native-mod",
+      "summary": "A native mod.", "authors": ["bob"],
+      "license": "MIT", "version": "2.0.1", "published": "2026-11-20",
+      "game": "26.3", "file": "skins_3d-2.0.1.hmod", "sha256": "{sha}",
+      "size": 16512, "runtime": "native", "status": "cached"
+    }}
+  ]
+}}"#
+    );
+    let index = Index::parse(&text).unwrap();
+    assert_eq!(index.projects.len(), 2, "left out: {:?}", index.left_out);
+    let cozy = index.project("cozy").unwrap();
+    assert_eq!(cozy.kind, Kind::Mod);
+    let version = &cozy.versions[0];
+    assert_eq!(
+        version.file.url,
+        "https://mirror.example/mods/files/cozy-1.0.0.hmod"
+    );
+    assert_eq!(version.capabilities.known(), [Capability::Registries]);
+    assert_eq!(index.installable(cozy, "26.3"), Some(version));
+    let skins = index.project("skins_3d").unwrap();
+    assert_eq!(skins.kind, Kind::NativeMod);
+}

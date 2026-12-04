@@ -33,6 +33,7 @@ pub(super) fn run_event_loop(mut game: Game<'_>) -> Result<()> {
         return result;
     }
     let mut split = split::Split::new(game);
+    crate::entry::boot_mark("loop: starting");
     let result = event_loop()?.run_app(&mut split);
     game = split.host;
     narrator::stop();
@@ -156,7 +157,9 @@ impl Loading {
         horizon_client::telemetry::note_display(&window);
         if horizon_ios_launcher::waiting() {
             self.window = Some(window);
+            crate::entry::boot_mark("launcher: presenting");
             horizon_ios_launcher::present();
+            crate::entry::boot_mark("launcher: presented");
             return;
         }
         // The renderer takes seconds to build and winit's window sits white

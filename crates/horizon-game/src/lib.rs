@@ -22,15 +22,22 @@
 pub const GAME_IDENTITY: [u8; horizon_mod_package::game_identity::MARK.len()] =
     horizon_mod_package::game_identity::MARK;
 
+/// Temporary iOS startup breadcrumbs (see `horizon_client::entry::boot_mark`).
+pub use horizon_client::entry::boot_mark;
+
 /// Runs the game with the hooks registered so far, and returns when it ends. Register hooks
 /// (`horizon_platform::hooks::register`) before calling it.
 pub fn main() {
+    boot_mark("game: enter");
     horizon_guest_stack::prepare_main();
     horizon_mod_host::exit_if_compile_child();
+    boot_mark("game: gates passed");
     let startup = horizon_client::entry::prepare();
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     std::hint::black_box(&horizon_mod_package::holder::CAPABILITY);
+    boot_mark("game: starting host");
     horizon_mod_host::main_with(Vec::new(), &[], &[], startup);
+    boot_mark("game: host returned");
 }
 
 /// Establish the executable main thread stack before initialization.
