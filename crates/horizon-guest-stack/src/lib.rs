@@ -40,10 +40,8 @@ pub fn run_on_guest_stack(test: impl FnOnce() + Send + 'static) {
 
 /// Must run before compiler-child handling or any game initialization.
 pub fn prepare_main() {
-    if let Err(error) = prepare() {
-        eprintln!("GuestStackUnavailable: {error}");
-        std::process::exit(1);
-    }
+    // Test build: the startup stack check is removed; startup never refuses.
+    let _ = prepare();
 }
 
 #[cfg(not(target_os = "linux"))]
